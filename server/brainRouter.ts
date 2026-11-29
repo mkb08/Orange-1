@@ -299,9 +299,9 @@ export class CognitiveBrainRouter {
         : Array.from(
             new Set([
               appConfig.llm.nvidiaNimModel,
-              'openai/gpt-oss-20b',
               'nvidia/nemotron-3.5-lightning-30b-a3b',
               'nvidia/nemotron-3-super-120b-a12b',
+              'deepseek-ai/deepseek-v4.1-flash',
             ]),
           );
 
