@@ -40,7 +40,7 @@ export async function browserExchangeDerivPkceToken(
     code_verifier: params.codeVerifier,
     redirect_uri: params.redirectUri,
   });
-  const res = await fetch('https://auth.deriv.com/oauth2/token', {
+  const res = await fetch('https://oauth.deriv.com/oauth2/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: body.toString(),

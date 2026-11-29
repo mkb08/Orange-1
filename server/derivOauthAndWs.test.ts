@@ -44,8 +44,8 @@ test('buildDerivOAuthUrl uses modern PKCE endpoint for alphanumeric Client IDs a
     codeChallenge: pkce.codeChallenge,
   });
   const parsedModern = new URL(modernUrl);
-  assert.equal(parsedModern.origin, 'https://auth.deriv.com');
-  assert.equal(parsedModern.pathname, '/oauth2/auth');
+  assert.equal(parsedModern.origin, 'https://oauth.deriv.com');
+  assert.equal(parsedModern.pathname, '/oauth2/authorize');
   assert.equal(parsedModern.searchParams.get('response_type'), 'code');
   assert.equal(parsedModern.searchParams.get('client_id'), '356cSmE88svIoFbsec3K5');
   assert.equal(parsedModern.searchParams.get('redirect_uri'), 'https://example.run.app/auth/callback');

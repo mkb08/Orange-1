@@ -1216,14 +1216,27 @@ async function startServer(): Promise<void> {
     const executionMode = (req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX') as WarRoomExecutionMode;
     const useLlm = typeof req.body?.useLlm === 'boolean' ? req.body.useLlm : undefined;
 
-    const snap = warRoomCouncil.start({
-      symbol,
-      scenario,
-      executionMode,
-      useLlm,
-      sessionClient: sessionCtx ? sessionCtx.derivClient : null,
-    });
-    res.json(snap);
+    if (executionMode === 'LIVE_DERIV' && (!sessionCtx || !sessionCtx.derivClient.getStatus().authorized)) {
+      res.status(400).json({
+        error: 'Live Deriv execution mode requires an authorized Deriv session. Please sign in with Deriv or PAT token on the OAuth & Sync tab first.',
+      });
+      return;
+    }
+
+    try {
+      const snap = warRoomCouncil.start({
+        symbol,
+        scenario,
+        executionMode,
+        useLlm,
+        sessionClient: sessionCtx ? sessionCtx.derivClient : null,
+      });
+      res.json(snap);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to start War Room Council.',
+      });
+    }
   });
 
   app.post('/api/phase4/warroom/stop', (_req, res) => {
@@ -1233,32 +1246,60 @@ async function startServer(): Promise<void> {
   app.post('/api/phase4/warroom/step', async (req, res) => {
     const bearer = extractBearerToken(req);
     const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const requestedMode = req.body?.executionMode;
+    if (requestedMode === 'LIVE_DERIV' && (!sessionCtx || !sessionCtx.derivClient.getStatus().authorized)) {
+      res.status(400).json({
+        error: 'Live Deriv execution mode requires an authorized Deriv session. Please sign in with Deriv or PAT token on the OAuth & Sync tab first.',
+      });
+      return;
+    }
+
     if (req.body?.symbol || req.body?.scenario || req.body?.executionMode || typeof req.body?.useLlm === 'boolean') {
       warRoomCouncil.configure({
         symbol: typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : undefined,
         scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
-        executionMode: req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : undefined,
+        executionMode: requestedMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : requestedMode === 'PAPER_SANDBOX' ? 'PAPER_SANDBOX' : undefined,
         useLlm: typeof req.body?.useLlm === 'boolean' ? req.body.useLlm : undefined,
         sessionClient: sessionCtx ? sessionCtx.derivClient : null,
       });
     }
     const deltaSec = Math.min(60, Math.max(1, Number.parseInt(String(req.body?.deltaSec ?? '15'), 10) || 15));
-    const snap = await warRoomCouncil.stepCycle(deltaSec);
-    res.json(snap);
+    try {
+      const snap = await warRoomCouncil.stepCycle(deltaSec);
+      res.json(snap);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'War Room step execution failed.',
+      });
+    }
   });
 
   app.post('/api/phase4/warroom/simulate-cycle', async (req, res) => {
     const bearer = extractBearerToken(req);
     const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
-    warRoomCouncil.configure({
-      symbol: typeof req.body?.symbol === 'string' && req.body.symbol.trim() ? req.body.symbol.trim() : undefined,
-      scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
-      executionMode: req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX',
-      useLlm: Boolean(req.body?.useLlm),
-      sessionClient: sessionCtx ? sessionCtx.derivClient : null,
-    });
-    const snap = await warRoomCouncil.runFullWindowSimulation();
-    res.json(snap);
+    const requestedMode = req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX';
+    if (requestedMode === 'LIVE_DERIV' && (!sessionCtx || !sessionCtx.derivClient.getStatus().authorized)) {
+      res.status(400).json({
+        error: 'Live Deriv execution mode requires an authorized Deriv session. Please sign in with Deriv or PAT token on the OAuth & Sync tab first.',
+      });
+      return;
+    }
+
+    try {
+      warRoomCouncil.configure({
+        symbol: typeof req.body?.symbol === 'string' && req.body.symbol.trim() ? req.body.symbol.trim() : undefined,
+        scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
+        executionMode: requestedMode,
+        useLlm: Boolean(req.body?.useLlm),
+        sessionClient: sessionCtx ? sessionCtx.derivClient : null,
+      });
+      const snap = await warRoomCouncil.runFullWindowSimulation();
+      res.json(snap);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'War Room simulation failed.',
+      });
+    }
   });
 
   // Vite or static production build

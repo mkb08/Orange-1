@@ -79,8 +79,8 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     appUrl: rawAppUrl,
     deriv: {
       appId: derivAppId,
-      oauthAuthorizeUrl: (env.DERIV_OAUTH_AUTHORIZE_URL || 'https://auth.deriv.com/oauth2/auth').trim(),
-      oauthTokenUrl: (env.DERIV_OAUTH_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim(),
+      oauthAuthorizeUrl: (env.DERIV_OAUTH_AUTHORIZE_URL || 'https://oauth.deriv.com/oauth2/authorize').trim(),
+      oauthTokenUrl: (env.DERIV_OAUTH_TOKEN_URL || 'https://oauth.deriv.com/oauth2/token').trim(),
       oauthScopes: (env.DERIV_OAUTH_SCOPES || 'trade account_manage').trim(),
       restBaseUrl: (env.DERIV_API_BASE_URL || 'https://api.derivws.com').trim(),
       wsPublicUrl: (env.DERIV_WS_PUBLIC_URL || 'wss://api.derivws.com/trading/v1/options/ws/public').trim(),

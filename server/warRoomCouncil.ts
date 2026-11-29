@@ -554,7 +554,10 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     let actualEntrySpot = metrics.currentSpot;
     let modeUsed: WarRoomExecutionMode = 'PAPER_SANDBOX';
 
-    if (this.executionMode === 'LIVE_DERIV' && this.activeSessionClient?.getStatus().authorized) {
+    if (this.executionMode === 'LIVE_DERIV') {
+      if (!this.activeSessionClient || !this.activeSessionClient.getStatus().authorized) {
+        throw new Error('Live Deriv execution mode requires an authorized Deriv session. Please sign in with Deriv or PAT token on the OAuth & Sync tab first.');
+      }
       try {
         const quote = await this.activeSessionClient.getNotouchProposal({
           symbol: candidate.symbol,
@@ -570,12 +573,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
         actualEntrySpot = quote.spot || metrics.currentSpot;
         modeUsed = 'LIVE_DERIV';
       } catch (err) {
-        this.pushMessage(
-          'Agent 19 — Infrastructure Auditor',
-          'EXECUTION',
-          'warning',
-          `Live Deriv order unavailable (${err instanceof Error ? err.message : 'WS error'}); opened mirrored sandbox contract instead.`,
-        );
+        throw new Error(`Live Deriv order execution failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 

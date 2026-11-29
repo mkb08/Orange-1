@@ -180,11 +180,14 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
           </div>
 
           <form onSubmit={handleFallbackSubmit} className="mt-6 border-t border-slate-200 pt-5">
-            <label htmlFor="oauth-fallback-input" className="block text-sm font-medium text-slate-900">
-              Paste OAuth Redirect URL / API Token Fallback
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="oauth-fallback-input" className="block text-sm font-medium text-slate-900">
+                Direct Deriv Personal Access Token (PAT) Sign-In
+              </label>
+              <span className="text-xs text-slate-500 font-mono-tabular">Deriv Settings → API Token</span>
+            </div>
             <p className="mt-1 text-xs text-slate-500">
-              If your Deriv redirect points elsewhere, paste the callback URL (<span className="font-mono-tabular">?code=...&state=...</span> or <span className="font-mono-tabular">?acct1=...</span>) or a Deriv Personal Access Token.
+              Generate a token with <span className="font-semibold text-slate-700">Trade</span> and <span className="font-semibold text-slate-700">Account Management</span> scopes on Deriv.com and paste it here for instant connection:
             </p>
             <div className="mt-3 flex flex-col gap-3 sm:flex-row">
               <input
@@ -192,15 +195,15 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
                 type="text"
                 value={fallbackInput}
                 onChange={(e) => setFallbackInput(e.target.value)}
-                placeholder="https://.../auth/callback?code=...&state=... or Deriv API token"
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                placeholder="e.g. a1-abcdef123456789 or JWT access token"
+                className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono-tabular text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
               />
               <button
                 type="submit"
                 disabled={submittingFallback}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
-                {submittingFallback ? 'Authorizing...' : 'Connect Fallback'}
+                {submittingFallback ? 'Authenticating PAT...' : 'Connect PAT Token'}
               </button>
             </div>
             {displayError && (

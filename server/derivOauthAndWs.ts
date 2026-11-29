@@ -1443,6 +1443,25 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   }
 
   public async getNotouchProposal(spec: DerivProposalSpec): Promise<DerivProposalQuote> {
+    let barrierToUse = spec.barrier;
+    try {
+      const offers = await this.getContractsForNotouch(spec.symbol);
+      const notouchOffer = offers.find((o) => o.contractType === 'NOTOUCH' && o.availableBarriers.length > 0);
+      if (notouchOffer && notouchOffer.availableBarriers.length > 0) {
+        const wantPositive = spec.barrier.startsWith('+');
+        const matching = notouchOffer.availableBarriers.find((b) =>
+          wantPositive ? b.startsWith('+') || !b.startsWith('-') : b.startsWith('-'),
+        );
+        if (matching) {
+          barrierToUse = matching;
+        } else {
+          barrierToUse = notouchOffer.availableBarriers[0];
+        }
+      }
+    } catch {
+      // Fallback to spec.barrier if contracts_for lookup fails
+    }
+
     const req: Record<string, unknown> = {
       proposal: 1,
       amount: spec.amount,
@@ -1450,7 +1469,8 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       contract_type: 'NOTOUCH',
       currency: spec.currency || this.activeCurrency || 'USD',
       symbol: spec.symbol,
-      barrier: spec.barrier,
+      underlying_symbol: spec.symbol,
+      barrier: barrierToUse,
     };
 
     if (spec.dateExpiry) {
@@ -1460,7 +1480,23 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       req.duration_unit = spec.durationUnit;
     }
 
-    const resp = await this.sendRequest(req);
+    let resp: Record<string, unknown>;
+    try {
+      resp = await this.sendRequest(req);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('InputValidationFailed')) {
+        try {
+          req.barrier = spec.barrier.replace('+', '');
+          resp = await this.sendRequest(req);
+        } catch {
+          delete req.barrier;
+          resp = await this.sendRequest(req);
+        }
+      } else {
+        throw err;
+      }
+    }
+
     const prop = resp.proposal as Record<string, unknown> | undefined;
     if (!prop || typeof prop.id !== 'string') {
       throw new Error('Deriv proposal response missing proposal ID.');
@@ -1474,7 +1510,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     return {
       id: prop.id,
       symbol: spec.symbol,
-      barrier: spec.barrier,
+      barrier: barrierToUse,
       duration: spec.duration,
       durationUnit: spec.durationUnit,
       askPrice,
