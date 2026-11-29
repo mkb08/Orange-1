@@ -139,7 +139,7 @@ export function buildDerivPkceOAuthUrl(options: {
   codeChallenge: string;
   codeChallengeMethod?: 'S256';
 }): string {
-  const clientId = (options.clientId || appConfig.deriv.appId).trim();
+  const clientId = (options.clientId || appConfig.deriv.oauthClientId || appConfig.deriv.appId).trim();
   const scope = (options.scope || appConfig.deriv.oauthScopes).trim();
   const params = new URLSearchParams({
     response_type: 'code',
@@ -256,15 +256,21 @@ export async function exchangeDerivPkceToken(params: {
   code: string;
   codeVerifier: string;
   clientId?: string;
+  clientSecret?: string;
   redirectUri: string;
 }): Promise<{ accessToken: string; tokenType: string; expiresIn: number; scope?: string }> {
+  const clientId = (params.clientId || appConfig.deriv.oauthClientId || appConfig.deriv.appId).trim();
+  const clientSecret = (params.clientSecret ?? appConfig.deriv.oauthClientSecret ?? '').trim();
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
-    client_id: (params.clientId || appConfig.deriv.appId).trim(),
+    client_id: clientId,
     code: params.code,
     code_verifier: params.codeVerifier,
     redirect_uri: params.redirectUri,
   });
+  if (clientSecret) {
+    body.set('client_secret', clientSecret);
+  }
 
   const res = await fetch(appConfig.deriv.oauthTokenUrl, {
     method: 'POST',
@@ -599,6 +605,38 @@ export interface DerivClientStatus {
   accounts: Array<Omit<DerivLinkedAccount, 'token'>>;
 }
 
+export function parseDerivDurationSpec(raw: string): {
+  value: number;
+  unit: 't' | 's' | 'm' | 'h' | 'd';
+  seconds: number;
+} | null {
+  const match = /^(\d+)([tsmhd])$/i.exec(raw.trim());
+  if (!match) return null;
+  const value = Number.parseInt(match[1], 10);
+  const unit = match[2].toLowerCase() as 't' | 's' | 'm' | 'h' | 'd';
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const mult = unit === 'd' ? 86400 : unit === 'h' ? 3600 : unit === 'm' ? 60 : unit === 's' ? 1 : 2;
+  return { value, unit, seconds: value * mult };
+}
+
+function roundDerivAmount(value: number, minValue = 0.01): number {
+  const safe = Number.isFinite(value) ? Math.max(minValue, value) : minValue;
+  return Math.round(safe * 100) / 100;
+}
+
+function formatBarrierWithSign(rawBarrier: string, wantPositive: boolean): string {
+  const cleaned = rawBarrier.trim();
+  if (/^[+-]\d+(\.\d+)?$/.test(cleaned)) {
+    const magnitude = cleaned.slice(1);
+    return `${wantPositive ? '+' : '-'}${magnitude}`;
+  }
+  const num = Number(cleaned);
+  if (Number.isFinite(num)) {
+    return `${wantPositive ? '+' : '-'}${Math.abs(num)}`;
+  }
+  return cleaned;
+}
+
 export class DerivOAuthAndWsClient extends EventEmitter {
   private ws: WebSocket | null = null;
   private reqIdCounter = 1;
@@ -650,6 +688,15 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     this.defaultWsUrl = this.wsUrl;
   }
 
+  public isOptionsApi(): boolean {
+    return (
+      this.authMode === 'oauth_bearer' ||
+      this.authMode === 'pat' ||
+      this.wsUrl.includes('api.derivws.com') ||
+      this.wsUrl.includes('/trading/v1/options/')
+    );
+  }
+
   public getStatus(): DerivClientStatus {
     const active = this.activeLoginId ? this.accounts.get(this.activeLoginId) : undefined;
     const serverConnected = this.ws?.readyState === WebSocket.OPEN;
@@ -699,6 +746,28 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     };
   }
 
+  public restoreStatelessSession(snapshot: {
+    authMode: DerivAuthMode;
+    bearerToken: string | null;
+    activeLoginId: string | null;
+    activeCurrency: string | null;
+    activeBalance: number | null;
+    accounts: DerivLinkedAccount[];
+    wsFallbackRequired?: boolean;
+  }): void {
+    this.authMode = snapshot.authMode;
+    this.bearerToken = snapshot.bearerToken;
+    this.activeLoginId = snapshot.activeLoginId;
+    this.activeCurrency = snapshot.activeCurrency;
+    this.activeBalance = snapshot.activeBalance;
+    this.wsFallbackRequired = Boolean(snapshot.wsFallbackRequired);
+    this.accounts.clear();
+    for (const acct of snapshot.accounts) {
+      this.accounts.set(acct.loginId, acct);
+    }
+    this.authorized = Boolean(snapshot.activeLoginId && (snapshot.bearerToken || this.accounts.size > 0));
+  }
+
   public async getAccountOtpWsUrl(loginId?: string): Promise<{ wsUrl: string; accountId: string }> {
     const accountId = (loginId || this.activeLoginId || '').trim();
     if (!accountId) {
@@ -744,6 +813,24 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       return this.connectPromise;
     }
 
+    // Deriv OTP WebSocket URLs are single-use and expire in 120s.
+    // Mint a fresh OTP automatically before connecting/reconnecting an Options API session.
+    let reauthenticatedViaOtp = false;
+    if (
+      !overrideWsUrl &&
+      !this.hasCustomWsUrl &&
+      (this.authMode === 'oauth_bearer' || this.authMode === 'pat') &&
+      this.activeLoginId
+    ) {
+      const token = this.bearerToken || this.accounts.get(this.activeLoginId)?.token;
+      if (token) {
+        const patAppId = this.authMode === 'pat' ? this.appId : undefined;
+        const { wsUrl: freshOtpUrl } = await requestDerivWsOtp(token, this.activeLoginId, patAppId);
+        this.wsUrl = freshOtpUrl;
+        reauthenticatedViaOtp = true;
+      }
+    }
+
     this.connecting = true;
     this.connectPromise = new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(this.wsUrl, {
@@ -772,6 +859,9 @@ export class DerivOAuthAndWsClient extends EventEmitter {
         this.connecting = false;
         this.reconnectAttempts = 0;
         this.lastError = null;
+        if (reauthenticatedViaOtp) {
+          this.authorized = true;
+        }
         this.startHeartbeat();
         this.emit('connected', { wsUrl: this.wsUrl });
         resolve();
@@ -902,28 +992,45 @@ export class DerivOAuthAndWsClient extends EventEmitter {
 
     // Handle streaming updates even if req_id matched an initial call
     if (msgType === 'balance' && payload.balance && typeof payload.balance === 'object') {
-      const bal = payload.balance as { balance?: number; currency?: string; loginid?: string };
-      if (typeof bal.balance === 'number') {
-        this.activeBalance = bal.balance;
+      const bal = payload.balance as { balance?: number | string; currency?: string; loginid?: string };
+      const parsedBal = Number(bal.balance);
+      if (bal.balance !== undefined && Number.isFinite(parsedBal)) {
+        this.activeBalance = parsedBal;
       }
       if (typeof bal.currency === 'string') {
         this.activeCurrency = bal.currency;
       }
-      if (bal.loginid && this.accounts.has(bal.loginid)) {
+      if (bal.loginid && this.accounts.has(bal.loginid) && Number.isFinite(parsedBal)) {
         const acct = this.accounts.get(bal.loginid)!;
-        acct.balance = bal.balance;
+        acct.balance = parsedBal;
       }
-      this.emit('balance', bal);
+      this.emit('balance', {
+        ...bal,
+        balance: Number.isFinite(parsedBal) ? parsedBal : this.activeBalance,
+      });
     } else if (msgType === 'transaction' && payload.transaction && typeof payload.transaction === 'object') {
       const txRaw = payload.transaction as Record<string, unknown>;
-      if (typeof txRaw.transaction_id === 'number') {
+      const txId = Number(txRaw.transaction_id);
+      if (Number.isFinite(txId) && txId > 0) {
+        const rawBalanceAfter = txRaw.balance_after ?? txRaw.balance;
+        const parsedBalanceAfter = Number(rawBalanceAfter);
+        const balanceAfter = Number.isFinite(parsedBalanceAfter)
+          ? parsedBalanceAfter
+          : (this.activeBalance ?? 0);
+        const contractIdNum = Number(txRaw.contract_id);
+        const symbolStr =
+          typeof txRaw.underlying_symbol === 'string' && txRaw.underlying_symbol
+            ? txRaw.underlying_symbol
+            : typeof txRaw.symbol === 'string' && txRaw.symbol
+              ? txRaw.symbol
+              : undefined;
         const record: DerivTransactionRecord = {
-          transactionId: txRaw.transaction_id,
+          transactionId: txId,
           action: String(txRaw.action || ''),
           amount: Number(txRaw.amount || 0),
-          balanceAfter: Number(txRaw.balance_after || 0),
-          contractId: typeof txRaw.contract_id === 'number' ? txRaw.contract_id : undefined,
-          symbol: typeof txRaw.symbol === 'string' ? txRaw.symbol : undefined,
+          balanceAfter,
+          contractId: Number.isFinite(contractIdNum) && contractIdNum > 0 ? contractIdNum : undefined,
+          symbol: symbolStr,
           transactionTime: Number(txRaw.transaction_time || Math.floor(Date.now() / 1000)),
           longcode: typeof txRaw.longcode === 'string' ? txRaw.longcode : undefined,
         };
@@ -931,7 +1038,9 @@ export class DerivOAuthAndWsClient extends EventEmitter {
           record,
           ...this.recentTransactions.filter((t) => t.transactionId !== record.transactionId),
         ].slice(0, 100);
-        this.activeBalance = record.balanceAfter;
+        if (Number.isFinite(parsedBalanceAfter)) {
+          this.activeBalance = parsedBalanceAfter;
+        }
         this.emit('transaction', record);
       }
     } else if (
@@ -940,21 +1049,22 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       typeof payload.proposal_open_contract === 'object'
     ) {
       const poc = payload.proposal_open_contract as Record<string, unknown>;
-      if (typeof poc.contract_id === 'number') {
+      const contractIdNum = Number(poc.contract_id);
+      if (Number.isFinite(contractIdNum) && contractIdNum > 0) {
         const contract: DerivOpenContract = {
-          contractId: poc.contract_id,
-          symbol: String(poc.underlying || poc.symbol || ''),
+          contractId: contractIdNum,
+          symbol: String(poc.underlying_symbol || poc.underlying || poc.symbol || ''),
           contractType: String(poc.contract_type || 'NOTOUCH'),
-          buyPrice: Number(poc.buy_price || 0),
-          bidPrice: Number(poc.bid_price || 0),
-          payout: Number(poc.payout || 0),
-          profit: Number(poc.profit || 0),
-          profitPercentage: Number(poc.profit_percentage || 0),
-          entrySpot: Number(poc.entry_spot || 0),
-          currentSpot: Number(poc.current_spot || 0),
-          barrier: String(poc.barrier || ''),
-          dateStart: Number(poc.date_start || 0),
-          dateExpiry: Number(poc.date_expiry || 0),
+          buyPrice: Number(poc.buy_price ?? 0) || 0,
+          bidPrice: Number(poc.bid_price ?? 0) || 0,
+          payout: Number(poc.payout ?? 0) || 0,
+          profit: Number(poc.profit ?? 0) || 0,
+          profitPercentage: Number(poc.profit_percentage ?? 0) || 0,
+          entrySpot: Number(poc.entry_spot ?? 0) || 0,
+          currentSpot: Number(poc.current_spot ?? 0) || 0,
+          barrier: String(poc.barrier ?? ''),
+          dateStart: Number(poc.date_start ?? 0) || 0,
+          dateExpiry: Number(poc.date_expiry ?? 0) || 0,
           isSold: Boolean(poc.is_sold),
           isValidToSell: Boolean(poc.is_valid_to_sell),
           status: String(poc.status || 'open'),
@@ -1104,15 +1214,21 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       throw new Error('No Deriv tokens provided.');
     }
 
-    // Modern PAT / OAuth Bearer token flow via api.derivws.com when using a modern App ID or single Bearer token
-    if (!isLegacyNumericAppId(this.appId) || tokens.some((t) => !t.startsWith('a1-'))) {
+    // Modern PAT / OAuth Bearer token flow via api.derivws.com
+    const firstToken = tokens[0];
+    const isExplicitOAuthBearer = firstToken.startsWith('ory_at_') || firstToken.startsWith('eyJ');
+    const isExplicitPat = firstToken.startsWith('pat_');
+    const shouldTryModern = isExplicitOAuthBearer || isExplicitPat || !isLegacyNumericAppId(this.appId) || !firstToken.startsWith('a1-');
+
+    if (shouldTryModern) {
+      const detectedMode: 'oauth_bearer' | 'pat' = isExplicitOAuthBearer ? 'oauth_bearer' : 'pat';
       try {
-        return await this.ingestOAuthBearerToken(tokens[0], undefined, 'pat');
+        return await this.ingestOAuthBearerToken(firstToken, undefined, detectedMode);
       } catch (modernErr) {
         const modernMsg = modernErr instanceof Error ? modernErr.message : String(modernErr);
         if (this.isTransportFailure(modernMsg)) {
-          this.authMode = 'pat';
-          this.bearerToken = tokens[0];
+          this.authMode = detectedMode;
+          this.bearerToken = firstToken;
           this.pendingRawTokens = Array.from(new Set([...this.pendingRawTokens, ...tokens]));
           this.wsFallbackRequired = true;
           this.connecting = false;
@@ -1120,8 +1236,9 @@ export class DerivOAuthAndWsClient extends EventEmitter {
           this.lastError = `${modernMsg} Browser Direct Bridge will authorize via Deriv Options API.`;
           return this.getStatus();
         }
-        // Only fall through to legacy WS authorize if token might be a legacy ws.derivws.com token
-        if (!tokens[0].startsWith('a1-')) {
+        // Only throw immediately for tokens that are unequivocally modern PAT/OAuth Bearer tokens;
+        // otherwise allow falling through to legacy WS authorize (e.g. 15-char legacy API tokens).
+        if (isExplicitPat || isExplicitOAuthBearer) {
           throw modernErr;
         }
       }
@@ -1296,7 +1413,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       }
 
       await Promise.allSettled([
-        this.sendRequest({ balance: 1, subscribe: 1, account: 'current' }),
+        this.sendRequest({ balance: 1, subscribe: 1 }),
         this.sendRequest({ transaction: 1, subscribe: 1 }),
         this.syncOpenPositionsFromDeriv(),
       ]);
@@ -1377,26 +1494,30 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   }
 
   public async getActiveNotouchSymbols(limit = 30): Promise<DerivActiveSymbol[]> {
-    const resp = await this.sendRequest({
-      active_symbols: 'brief',
-      product_type: 'basic',
-    });
+    const reqBody: Record<string, unknown> = this.isOptionsApi()
+      ? { active_symbols: 'brief' }
+      : { active_symbols: 'brief', product_type: 'basic' };
+    const resp = await this.sendRequest(reqBody);
     const list = Array.isArray(resp.active_symbols)
       ? (resp.active_symbols as Array<Record<string, unknown>>)
       : [];
 
     return list
-      .filter((s) => Number(s.exchange_is_open) === 1)
-      .map((s) => ({
-        symbol: String(s.symbol || ''),
-        displayName: String(s.display_name || s.symbol || ''),
-        market: String(s.market || ''),
-        marketDisplayName: String(s.market_display_name || s.market || ''),
-        submarket: String(s.submarket || ''),
-        submarketDisplayName: String(s.submarket_display_name || s.submarket || ''),
-        pip: Number(s.pip || 0.01),
-        exchangeIsOpen: Number(s.exchange_is_open) === 1,
-      }))
+      .filter((s) => Number(s.exchange_is_open) === 1 && Number(s.is_trading_suspended || 0) !== 1)
+      .map((s) => {
+        const sym = String(s.underlying_symbol || s.symbol || '');
+        return {
+          symbol: sym,
+          displayName: String(s.underlying_symbol_name || s.display_name || sym),
+          market: String(s.market || ''),
+          marketDisplayName: String(s.market_display_name || s.market || ''),
+          submarket: String(s.submarket || ''),
+          submarketDisplayName: String(s.submarket_display_name || s.submarket || ''),
+          pip: Number(s.pip_size ?? s.pip ?? 0.01),
+          exchangeIsOpen: Number(s.exchange_is_open) === 1,
+        };
+      })
+      .filter((s) => s.symbol.length > 0)
       .slice(0, limit);
   }
 
@@ -1404,11 +1525,10 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     symbol: string,
     currency = 'USD',
   ): Promise<DerivNotouchContractOffer[]> {
-    const resp = await this.sendRequest({
-      contracts_for: symbol,
-      currency,
-      product_type: 'basic',
-    });
+    const reqBody: Record<string, unknown> = this.isOptionsApi()
+      ? { contracts_for: symbol }
+      : { contracts_for: symbol, currency, product_type: 'basic' };
+    const resp = await this.sendRequest(reqBody);
     const contractsFor = resp.contracts_for as { available?: Array<Record<string, unknown>> } | undefined;
     const available = contractsFor?.available || [];
 
@@ -1416,13 +1536,15 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       .filter((c) => String(c.contract_type || '').toUpperCase() === 'NOTOUCH')
       .map((c) => {
         const availableBarriers: string[] = [];
-        if (typeof c.barrier === 'string') availableBarriers.push(c.barrier);
-        if (typeof c.high_barrier === 'string') availableBarriers.push(c.high_barrier);
-        if (typeof c.low_barrier === 'string') availableBarriers.push(c.low_barrier);
-        if (Array.isArray(c.barrier_choices)) {
-          for (const b of c.barrier_choices) {
-            if (typeof b === 'string' && !availableBarriers.includes(b)) {
-              availableBarriers.push(b);
+        if (typeof c.barrier === 'string' && c.barrier.trim()) availableBarriers.push(c.barrier.trim());
+        if (typeof c.high_barrier === 'string' && c.high_barrier.trim()) availableBarriers.push(c.high_barrier.trim());
+        if (typeof c.low_barrier === 'string' && c.low_barrier.trim()) availableBarriers.push(c.low_barrier.trim());
+        for (const listCandidate of [c.available_barriers, c.barrier_choices]) {
+          if (Array.isArray(listCandidate)) {
+            for (const b of listCandidate) {
+              if (typeof b === 'string' && b.trim() && !availableBarriers.includes(b.trim())) {
+                availableBarriers.push(b.trim());
+              }
             }
           }
         }
@@ -1434,7 +1556,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
           contractType: 'NOTOUCH' as const,
           barrierCategory: String(c.barrier_category || ''),
           barriers: Number(c.barriers || 1),
-          minDuration: String(c.min_contract_duration || '1m'),
+          minDuration: String(c.min_contract_duration || '2m'),
           maxDuration: String(c.max_contract_duration || '365d'),
           availableBarriers,
           expiryType: String(c.expiry_type || 'intraday'),
@@ -1443,58 +1565,142 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   }
 
   public async getNotouchProposal(spec: DerivProposalSpec): Promise<DerivProposalQuote> {
-    let barrierToUse = spec.barrier;
+    let offers: DerivNotouchContractOffer[] = [];
     try {
-      const offers = await this.getContractsForNotouch(spec.symbol);
-      const notouchOffer = offers.find((o) => o.contractType === 'NOTOUCH' && o.availableBarriers.length > 0);
-      if (notouchOffer && notouchOffer.availableBarriers.length > 0) {
-        const wantPositive = spec.barrier.startsWith('+');
-        const matching = notouchOffer.availableBarriers.find((b) =>
-          wantPositive ? b.startsWith('+') || !b.startsWith('-') : b.startsWith('-'),
-        );
-        if (matching) {
-          barrierToUse = matching;
-        } else {
-          barrierToUse = notouchOffer.availableBarriers[0];
-        }
-      }
+      offers = await this.getContractsForNotouch(spec.symbol, spec.currency || this.activeCurrency || 'USD');
     } catch {
-      // Fallback to spec.barrier if contracts_for lookup fails
+      // Proceed with requested parameters if contracts_for lookup fails
     }
 
-    const req: Record<string, unknown> = {
-      proposal: 1,
-      amount: spec.amount,
-      basis: spec.basis || 'stake',
-      contract_type: 'NOTOUCH',
-      currency: spec.currency || this.activeCurrency || 'USD',
-      symbol: spec.symbol,
-      underlying_symbol: spec.symbol,
-      barrier: barrierToUse,
+    const intradayOffer =
+      offers.find((o) => o.expiryType === 'intraday') ||
+      offers.find((o) => o.availableBarriers.length > 0) ||
+      offers[0];
+
+    const wantPositive = !spec.barrier.trim().startsWith('-');
+    let barrierToUse = spec.barrier.trim();
+    const fallbackOfferBarrier = (() => {
+      if (!intradayOffer || intradayOffer.availableBarriers.length === 0) return null;
+      const sameSign = intradayOffer.availableBarriers.find((b) =>
+        wantPositive ? b.startsWith('+') || !b.startsWith('-') : b.startsWith('-'),
+      );
+      if (sameSign) return sameSign;
+      return formatBarrierWithSign(intradayOffer.availableBarriers[0], wantPositive);
+    })();
+
+    if (!barrierToUse && fallbackOfferBarrier) {
+      barrierToUse = fallbackOfferBarrier;
+    }
+
+    // Reconcile duration with Deriv's live NOTOUCH contract rules:
+    // Deriv synthetic intraday NOTOUCH contracts enforce minute resolution & min_contract_duration (typically 2m).
+    let durationToUse = Math.max(1, Math.round(spec.duration));
+    let durationUnitToUse: DerivProposalSpec['durationUnit'] = spec.durationUnit;
+    const minParsed = intradayOffer ? parseDerivDurationSpec(intradayOffer.minDuration) : null;
+    if (!spec.dateExpiry && durationUnitToUse !== 't') {
+      if (minParsed && minParsed.unit === 'm') {
+        if (durationUnitToUse === 's') {
+          durationToUse = Math.max(minParsed.value, Math.ceil(durationToUse / 60));
+          durationUnitToUse = 'm';
+        } else if (durationUnitToUse === 'm' && durationToUse < minParsed.value) {
+          durationToUse = minParsed.value;
+        }
+      } else if (minParsed && minParsed.unit === 's' && durationUnitToUse === 's' && durationToUse < minParsed.value) {
+        durationToUse = minParsed.value;
+      }
+    }
+
+    const useOptionsApi = this.isOptionsApi();
+    const amountRounded = roundDerivAmount(spec.amount, 0.35);
+
+    const buildRequest = (opts: {
+      optionsApi: boolean;
+      barrier: string;
+      duration: number;
+      durationUnit: DerivProposalSpec['durationUnit'];
+    }): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {
+        proposal: 1,
+        amount: amountRounded,
+        basis: spec.basis || 'stake',
+        contract_type: 'NOTOUCH',
+        currency: spec.currency || this.activeCurrency || 'USD',
+        barrier: opts.barrier,
+      };
+      if (opts.optionsApi) {
+        payload.underlying_symbol = spec.symbol;
+      } else {
+        payload.symbol = spec.symbol;
+      }
+      if (spec.dateExpiry) {
+        payload.date_expiry = spec.dateExpiry;
+      } else {
+        payload.duration = opts.duration;
+        payload.duration_unit = opts.durationUnit;
+      }
+      return payload;
     };
 
-    if (spec.dateExpiry) {
-      req.date_expiry = spec.dateExpiry;
-    } else {
-      req.duration = spec.duration;
-      req.duration_unit = spec.durationUnit;
-    }
+    let currentOptionsApi = useOptionsApi;
+    let resp: Record<string, unknown> | null = null;
+    let lastErr: unknown = null;
 
-    let resp: Record<string, unknown>;
-    try {
-      resp = await this.sendRequest(req);
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('InputValidationFailed')) {
-        try {
-          req.barrier = spec.barrier.replace('+', '');
-          resp = await this.sendRequest(req);
-        } catch {
-          delete req.barrier;
-          resp = await this.sendRequest(req);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const req = buildRequest({
+        optionsApi: currentOptionsApi,
+        barrier: barrierToUse,
+        duration: durationToUse,
+        durationUnit: durationUnitToUse,
+      });
+      try {
+        resp = await this.sendRequest(req);
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const lower = msg.toLowerCase();
+
+        // 1. Endpoint schema mismatch between Options API (underlying_symbol) and Legacy v3 (symbol)
+        if (
+          lower.includes('inputvalidationfailed') &&
+          (lower.includes('underlying_symbol') || lower.includes('symbol')) &&
+          attempt === 0
+        ) {
+          currentOptionsApi = !currentOptionsApi;
+          continue;
         }
-      } else {
+
+        // 2. Duration rejected (e.g. seconds or <2m not offered for NOTOUCH on synthetics)
+        if (
+          !spec.dateExpiry &&
+          (lower.includes('duration') || lower.includes('not offered for this')) &&
+          (durationUnitToUse === 's' || (durationUnitToUse === 'm' && durationToUse < Math.max(2, minParsed?.unit === 'm' ? minParsed.value : 2)))
+        ) {
+          const minMins = Math.max(2, minParsed?.unit === 'm' ? minParsed.value : 2);
+          durationToUse =
+            durationUnitToUse === 's'
+              ? Math.max(minMins, Math.ceil(durationToUse / 60))
+              : minMins;
+          durationUnitToUse = 'm';
+          continue;
+        }
+
+        // 3. Barrier rejected (e.g. too close to spot or unsupported offset) -> retry with matching-sign Deriv offer barrier
+        if (
+          fallbackOfferBarrier &&
+          barrierToUse !== fallbackOfferBarrier &&
+          (lower.includes('barrier') || lower.includes('offset') || lower.includes('close to spot'))
+        ) {
+          barrierToUse = fallbackOfferBarrier;
+          continue;
+        }
+
         throw err;
       }
+    }
+
+    if (!resp) {
+      throw lastErr instanceof Error ? lastErr : new Error('Deriv proposal request failed.');
     }
 
     const prop = resp.proposal as Record<string, unknown> | undefined;
@@ -1502,8 +1708,8 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       throw new Error('Deriv proposal response missing proposal ID.');
     }
 
-    const askPrice = Number(prop.ask_price || spec.amount);
-    const payout = Number(prop.payout || 0);
+    const askPrice = Number(prop.ask_price ?? amountRounded);
+    const payout = Number(prop.payout ?? 0);
     const netProfit = Math.max(0, payout - askPrice);
     const breakEvenNoTouch = payout > 0 ? askPrice / payout : 1;
 
@@ -1511,16 +1717,16 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       id: prop.id,
       symbol: spec.symbol,
       barrier: barrierToUse,
-      duration: spec.duration,
-      durationUnit: spec.durationUnit,
+      duration: durationToUse,
+      durationUnit: durationUnitToUse,
       askPrice,
       payout,
-      spot: Number(prop.spot || 0),
+      spot: Number(prop.spot ?? 0),
       netProfit,
       impliedNoTouchBreakEvenProb: breakEvenNoTouch,
       impliedTouchBreakEvenProb: 1 - breakEvenNoTouch,
       yieldRatio: askPrice > 0 ? netProfit / askPrice : 0,
-      dateExpiry: Number(prop.date_expiry || 0),
+      dateExpiry: Number(prop.date_expiry ?? 0),
       longcode: String(prop.longcode || ''),
     };
   }
@@ -1558,26 +1764,37 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     if (!this.authorized) {
       throw new Error('Cannot execute buy: no Deriv account is currently authorized.');
     }
+    const priceRounded = roundDerivAmount(maxPrice, 0.01);
     const resp = await this.sendRequest({
       buy: proposalId,
-      price: maxPrice,
+      price: priceRounded,
     });
     const buy = resp.buy as Record<string, unknown> | undefined;
-    if (!buy || typeof buy.contract_id !== 'number') {
+    const contractId = Number(buy?.contract_id);
+    if (!buy || !Number.isFinite(contractId) || contractId <= 0) {
       throw new Error('Deriv buy response missing contract_id.');
+    }
+    const balanceAfter = Number(buy.balance_after);
+    if (buy.balance_after !== undefined && Number.isFinite(balanceAfter)) {
+      this.activeBalance = balanceAfter;
+      this.emit('balance', {
+        balance: balanceAfter,
+        currency: this.activeCurrency || 'USD',
+        loginid: this.activeLoginId || undefined,
+      });
     }
     // Subscribe immediately to live tick-by-tick contract telemetry for Agent 16
     await this.sendRequest({
       proposal_open_contract: 1,
-      contract_id: buy.contract_id,
+      contract_id: contractId,
       subscribe: 1,
     }).catch(() => {});
 
     return {
-      contractId: buy.contract_id,
-      buyPrice: Number(buy.buy_price || maxPrice),
-      payout: Number(buy.payout || 0),
-      transactionId: Number(buy.transaction_id || 0),
+      contractId,
+      buyPrice: Number(buy.buy_price ?? priceRounded),
+      payout: Number(buy.payout ?? 0),
+      transactionId: Number(buy.transaction_id ?? 0),
     };
   }
 
@@ -1588,18 +1805,28 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     if (!this.authorized) {
       throw new Error('Cannot execute sell: no Deriv account is currently authorized.');
     }
+    const priceRounded = minPrice > 0 ? roundDerivAmount(minPrice, 0.01) : 0;
     const resp = await this.sendRequest({
       sell: contractId,
-      price: minPrice,
+      price: priceRounded,
     });
     const sell = resp.sell as Record<string, unknown> | undefined;
     if (!sell) {
       throw new Error('Deriv sell response missing confirmation.');
     }
+    const balanceAfter = Number(sell.balance_after);
+    if (sell.balance_after !== undefined && Number.isFinite(balanceAfter)) {
+      this.activeBalance = balanceAfter;
+      this.emit('balance', {
+        balance: balanceAfter,
+        currency: this.activeCurrency || 'USD',
+        loginid: this.activeLoginId || undefined,
+      });
+    }
     return {
       contractId,
-      soldFor: Number(sell.sold_for || 0),
-      transactionId: Number(sell.transaction_id || 0),
+      soldFor: Number(sell.sold_for ?? 0),
+      transactionId: Number(sell.transaction_id ?? 0),
     };
   }
 

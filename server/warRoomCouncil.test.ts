@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WebSocketServer } from 'ws';
 import { SyndicateDataCollector } from './dataCollector.ts';
+import { DerivOAuthAndWsClient } from './derivOauthAndWs.ts';
 import { ChimeraSelfLearningEngine } from './selfLearningEngine.ts';
 import { buildMatrixHeatmapCells, WarRoomCouncilOrchestrator } from './warRoomCouncil.ts';
 import {
@@ -82,3 +84,169 @@ test('buildMatrixHeatmapCells deduplicates into crisp directional/offset/duratio
   assert.ok(cells.some((c) => c.direction === 'UPPER'));
   assert.ok(cells.some((c) => c.direction === 'LOWER'));
 });
+
+test('WarRoomCouncil executes LIVE_DERIV NOTOUCH order cleanly against strict Deriv Options API v1 server', async () => {
+  const proposalPayloads: Array<Record<string, unknown>> = [];
+  const buyPayloads: Array<Record<string, unknown>> = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const reqId = msg.req_id;
+
+      if (msg.ping) {
+        socket.send(JSON.stringify({ msg_type: 'ping', ping: 'pong', req_id: reqId }));
+        return;
+      }
+      if (msg.contracts_for) {
+        assert.equal('currency' in msg, false, 'Options API contracts_for must not send currency');
+        assert.equal('product_type' in msg, false, 'Options API contracts_for must not send product_type');
+        socket.send(
+          JSON.stringify({
+            msg_type: 'contracts_for',
+            req_id: reqId,
+            contracts_for: {
+              available: [
+                {
+                  contract_type: 'NOTOUCH',
+                  expiry_type: 'intraday',
+                  min_contract_duration: '2m',
+                  max_contract_duration: '1d',
+                  barrier: '+2.50',
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.proposal) {
+        proposalPayloads.push(msg);
+        if ('symbol' in msg) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: symbol' },
+            }),
+          );
+          return;
+        }
+        if (msg.duration_unit === 's') {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'ContractCreationFailure', message: 'Trading is not offered for this duration' },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal',
+            req_id: reqId,
+            proposal: {
+              id: 'live-prop-99999999999999999999999999999999',
+              ask_price: Number(msg.amount),
+              payout: Number((Number(msg.amount) * 1.25).toFixed(2)),
+              spot: 1001.5,
+              date_expiry: Math.floor(Date.now() / 1000) + 120,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.buy) {
+        buyPayloads.push(msg);
+        socket.send(
+          JSON.stringify({
+            msg_type: 'buy',
+            req_id: reqId,
+            buy: {
+              contract_id: 88123456,
+              buy_price: Number(msg.price) > 10 ? 10 : Number(msg.price),
+              payout: 12.5,
+              balance_after: 9990,
+              transaction_id: 990011,
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.proposal_open_contract) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal_open_contract',
+            req_id: reqId,
+            proposal_open_contract: {
+              contract_id: 88123456,
+              underlying_symbol: 'R_100',
+              contract_type: 'NOTOUCH',
+              buy_price: '10.00',
+              bid_price: '10.80',
+              payout: '12.50',
+              profit: '0.80',
+              profit_percentage: 8.0,
+              entry_spot: '1001.50',
+              current_spot: '1001.40',
+              barrier: '1004.00',
+              date_start: Math.floor(Date.now() / 1000),
+              date_expiry: Math.floor(Date.now() / 1000) + 120,
+              is_sold: 0,
+              is_valid_to_sell: 1,
+              status: 'open',
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  const collector = new SyndicateDataCollector(':memory:');
+  const engine = new ChimeraSelfLearningEngine(collector);
+  const council = new WarRoomCouncilOrchestrator(collector, engine);
+  const derivClient = new DerivOAuthAndWsClient({
+    appId: '356cSmE88svIoFbsec3K5',
+    wsUrl: `ws://127.0.0.1:${addr.port}/trading/v1/options/ws/demo`,
+  });
+
+  try {
+    await derivClient.ensureConnected();
+    (derivClient as unknown as { authorized: boolean }).authorized = true;
+    (derivClient as unknown as { authMode: string }).authMode = 'oauth_bearer';
+    (derivClient as unknown as { activeLoginId: string }).activeLoginId = 'DOT90004580';
+    (derivClient as unknown as { activeCurrency: string }).activeCurrency = 'USD';
+
+    council.configure({
+      symbol: 'R_100',
+      scenario: 'theta_compression',
+      executionMode: 'LIVE_DERIV',
+      sessionClient: derivClient,
+    });
+
+    // Step to t=135s so Last-3-Min consensus fires and executes live Deriv order
+    for (let i = 0; i < 9; i += 1) {
+      await council.stepCycle(15);
+    }
+
+    const snap = council.getSnapshot();
+    assert.ok(snap.activePosition, 'Expected live Deriv position to be opened');
+    assert.equal(snap.activePosition!.mode, 'LIVE_DERIV');
+    assert.equal(snap.activePosition!.contractId, 88123456);
+    assert.equal(proposalPayloads.length, 1);
+    assert.equal('symbol' in proposalPayloads[0], false);
+    assert.equal(proposalPayloads[0].underlying_symbol, 'R_100');
+    assert.equal(proposalPayloads[0].duration_unit, 'm');
+    assert.equal(buyPayloads.length, 1);
+    assert.equal(buyPayloads[0].buy, 'live-prop-99999999999999999999999999999999');
+  } finally {
+    derivClient.disconnect();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+

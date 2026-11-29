@@ -544,10 +544,12 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     candidate: MatrixCellEvaluation,
     consensus: ArbiterConsensusResult,
   ): Promise<void> {
-    const stakeUsd = Math.max(1, consensus.recommendedStakeUsd || candidate.kellyStakeUsd);
+    let stakeUsd = Math.round(Math.max(1, consensus.recommendedStakeUsd || candidate.kellyStakeUsd) * 100) / 100;
     const metrics = this.latestMetrics!;
     const entryElapsedSec = this.currentElapsedSec;
-    const expirySecInWindow = Math.min(300, entryElapsedSec + candidate.durationSec);
+    let actualDurationSec = candidate.durationSec;
+    let actualDurationSpec = `${candidate.durationValue}${candidate.durationUnit}`;
+    let actualBarrierOffset = candidate.barrierOffset;
 
     let contractId = this.contractSeq++;
     let actualPayout = Math.round((stakeUsd * (candidate.estimatedPayout / Math.max(candidate.askPrice, 1e-6))) * 100) / 100;
@@ -567,20 +569,36 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
           amount: stakeUsd,
           basis: 'stake',
         });
-        const bought = await this.activeSessionClient.buyNotouchContract(quote.id, quote.askPrice * 1.02);
+        const maxBuyPrice = Math.round(quote.askPrice * 1.02 * 100) / 100;
+        const bought = await this.activeSessionClient.buyNotouchContract(quote.id, maxBuyPrice);
         contractId = bought.contractId;
-        actualPayout = bought.payout;
+        stakeUsd = Math.round(bought.buyPrice * 100) / 100;
+        actualPayout = Math.round(bought.payout * 100) / 100;
         actualEntrySpot = quote.spot || metrics.currentSpot;
+        actualBarrierOffset = quote.barrier || candidate.barrierOffset;
+        actualDurationSpec = `${quote.duration}${quote.durationUnit}`;
+        actualDurationSec =
+          quote.durationUnit === 'm'
+            ? quote.duration * 60
+            : quote.durationUnit === 'h'
+              ? quote.duration * 3600
+              : quote.durationUnit === 's'
+                ? quote.duration
+                : candidate.durationSec;
         modeUsed = 'LIVE_DERIV';
       } catch (err) {
         throw new Error(`Live Deriv order execution failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
+    const expirySecInWindow = Math.min(300, entryElapsedSec + actualDurationSec);
+    const parsedRelOffset = Number(actualBarrierOffset);
     const barrierNum =
-      candidate.direction === 'UPPER'
-        ? actualEntrySpot + Math.abs(candidate.barrierPrice - candidate.spot)
-        : actualEntrySpot - Math.abs(candidate.spot - candidate.barrierPrice);
+      Number.isFinite(parsedRelOffset) && (actualBarrierOffset.startsWith('+') || actualBarrierOffset.startsWith('-'))
+        ? actualEntrySpot + parsedRelOffset
+        : candidate.direction === 'UPPER'
+          ? actualEntrySpot + Math.abs(candidate.barrierPrice - candidate.spot)
+          : actualEntrySpot - Math.abs(candidate.spot - candidate.barrierPrice);
 
     const pos: WarRoomPosition = {
       contractId,
@@ -589,16 +607,16 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       mode: modeUsed,
       cellKey: candidate.cellKey,
       direction: candidate.direction,
-      barrierOffset: candidate.barrierOffset,
+      barrierOffset: actualBarrierOffset,
       barrierPrice: Math.round(barrierNum * 10000) / 10000,
       entryElapsedSec,
-      durationSec: candidate.durationSec,
+      durationSec: actualDurationSec,
       expirySecInWindow,
       stakeUsd,
       payoutUsd: actualPayout,
       entrySpot: actualEntrySpot,
       currentSpot: actualEntrySpot,
-      bidPrice: stakeUsd * 0.96,
+      bidPrice: Math.round(stakeUsd * 0.96 * 100) / 100,
       maeDistance: Math.abs(barrierNum - actualEntrySpot),
       bestEntrySec: entryElapsedSec,
       status: 'OPEN',
@@ -615,8 +633,8 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       elapsedSec: entryElapsedSec,
       cellKey: candidate.cellKey,
       archetype: candidate.archetype,
-      barrier: candidate.barrierOffset,
-      durationSpec: `${candidate.durationValue}${candidate.durationUnit}`,
+      barrier: actualBarrierOffset,
+      durationSpec: actualDurationSpec,
       askPrice: stakeUsd,
       payout: actualPayout,
       fptProb: candidate.fptSurvivalProb,
@@ -629,7 +647,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       'Agent 3 & Agent 15 — Execution Desk',
       'EXECUTION',
       'positive',
-      `OPENED #${pos.contractId} (${modeUsed}): ${pos.symbol} ${pos.direction} ${pos.barrierOffset} (Barrier ${pos.barrierPrice.toFixed(2)}), Stake $${pos.stakeUsd.toFixed(2)} -> Payout $${pos.payoutUsd.toFixed(2)}. Agent 16 Guardian armed.`,
+      `OPENED #${pos.contractId} (${modeUsed}): ${pos.symbol} ${pos.direction} ${pos.barrierOffset} (Barrier ${pos.barrierPrice.toFixed(2)}, ${actualDurationSpec}), Stake $${pos.stakeUsd.toFixed(2)} -> Payout $${pos.payoutUsd.toFixed(2)}. Agent 16 Guardian armed.`,
     );
   }
 
@@ -637,15 +655,40 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     const pos = this.activePosition;
     if (!pos || pos.status !== 'OPEN') return;
 
-    pos.currentSpot = spot;
+    const liveContract =
+      pos.mode === 'LIVE_DERIV' && this.activeSessionClient
+        ? this.activeSessionClient.getOpenContracts().find((c) => c.contractId === pos.contractId)
+        : undefined;
+
+    if (liveContract) {
+      if (liveContract.currentSpot > 0) {
+        pos.currentSpot = liveContract.currentSpot;
+      }
+      if (liveContract.bidPrice > 0) {
+        pos.bidPrice = Math.round(liveContract.bidPrice * 100) / 100;
+      }
+      pos.pnlUsd = Math.round(liveContract.profit * 100) / 100;
+      if (liveContract.isSold) {
+        pos.status = liveContract.status === 'won' || liveContract.profit > 0 ? 'WON' : 'LOST';
+        pos.closedAt = Date.now();
+        this.finalizeClosedPosition(
+          pos,
+          `Deriv settled live contract #${pos.contractId} (${liveContract.status}, PnL $${pos.pnlUsd.toFixed(2)}).`,
+        );
+        return;
+      }
+    }
+
+    const effectiveSpot = liveContract && liveContract.currentSpot > 0 ? liveContract.currentSpot : spot;
+    pos.currentSpot = effectiveSpot;
     const distToBarrier =
-      pos.direction === 'UPPER' ? pos.barrierPrice - spot : spot - pos.barrierPrice;
+      pos.direction === 'UPPER' ? pos.barrierPrice - effectiveSpot : effectiveSpot - pos.barrierPrice;
     if (distToBarrier < pos.maeDistance) {
       pos.maeDistance = Math.max(0, Math.round(distToBarrier * 10000) / 10000);
     }
 
-    // 1. Check barrier touch breach
-    if (distToBarrier <= 0) {
+    // 1. Check barrier touch breach (for live contracts, defer settlement to Deriv if live telemetry is active)
+    if (distToBarrier <= 0 && !liveContract) {
       pos.status = 'LOST';
       pos.pnlUsd = Math.round(-pos.stakeUsd * 100) / 100;
       pos.bidPrice = 0;
@@ -655,7 +698,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     }
 
     // 2. Check expiry reached without touch -> WON
-    if (elapsedSec >= pos.expirySecInWindow) {
+    if (elapsedSec >= pos.expirySecInWindow && !liveContract) {
       pos.status = 'WON';
       pos.pnlUsd = Math.round((pos.payoutUsd - pos.stakeUsd) * 100) / 100;
       pos.bidPrice = pos.payoutUsd;
@@ -665,26 +708,30 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     }
 
     // 3. Mark-to-market live bid via FPT survival & evaluate Agent 16 Guardian
-    const remainingSec = Math.max(1, pos.expirySecInWindow - elapsedSec);
+    const remainingSec = liveContract && liveContract.dateExpiry > 0
+      ? Math.max(1, liveContract.dateExpiry - Math.floor(Date.now() / 1000))
+      : Math.max(1, pos.expirySecInWindow - elapsedSec);
     const prevTick = this.windowTicks.length >= 2 ? this.windowTicks[this.windowTicks.length - 2] : null;
     const velocity = prevTick
-      ? (spot - prevTick.quote) / Math.max(0.5, (elapsedSec - Math.max(0, elapsedSec - 2)))
+      ? (effectiveSpot - prevTick.quote) / Math.max(0.5, (elapsedSec - Math.max(0, elapsedSec - 2)))
       : 0;
-    const sigma = Math.max(this.latestMetrics?.sigmaLast60s ?? spot * 0.0002, spot * 0.00008);
+    const sigma = Math.max(this.latestMetrics?.sigmaLast60s ?? effectiveSpot * 0.0002, effectiveSpot * 0.00008);
 
     const liveSurvival = computeFptSurvivalProbability({
-      spot,
+      spot: effectiveSpot,
       barrierPrice: pos.barrierPrice,
       sigmaPerSqrtSec: sigma,
       remainingSeconds: remainingSec,
       driftPerSec: velocity,
     });
 
-    // Resale price converges from stake toward payout as liveSurvival approaches 1 and remainingSec shrinks
-    const timeProgress = 1 - remainingSec / Math.max(1, pos.durationSec);
-    const fairBid = pos.payoutUsd * liveSurvival * (0.94 + 0.05 * timeProgress);
-    pos.bidPrice = Math.round(Math.max(0.1, Math.min(pos.payoutUsd * 0.99, fairBid)) * 100) / 100;
-    pos.pnlUsd = Math.round((pos.bidPrice - pos.stakeUsd) * 100) / 100;
+    if (!liveContract || liveContract.bidPrice <= 0) {
+      // Resale price converges from stake toward payout as liveSurvival approaches 1 and remainingSec shrinks
+      const timeProgress = 1 - remainingSec / Math.max(1, pos.durationSec);
+      const fairBid = pos.payoutUsd * liveSurvival * (0.94 + 0.05 * timeProgress);
+      pos.bidPrice = Math.round(Math.max(0.1, Math.min(pos.payoutUsd * 0.99, fairBid)) * 100) / 100;
+      pos.pnlUsd = Math.round((pos.bidPrice - pos.stakeUsd) * 100) / 100;
+    }
 
     const policy = this.learningEngine.getStateSnapshot().evolvedPolicy;
     const guardian = evaluateAgent16Guardian({
@@ -692,7 +739,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       symbol: pos.symbol,
       direction: pos.direction,
       entrySpot: pos.entrySpot,
-      currentSpot: spot,
+      currentSpot: effectiveSpot,
       barrierPrice: pos.barrierPrice,
       buyPrice: pos.stakeUsd,
       bidPrice: pos.bidPrice,
@@ -707,12 +754,19 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
 
     if (guardian.shouldSell) {
       let soldFor = pos.bidPrice;
-      if (pos.mode === 'LIVE_DERIV' && this.activeSessionClient?.getStatus().authorized) {
+      if (pos.mode === 'LIVE_DERIV') {
+        if (liveContract && !liveContract.isValidToSell) {
+          return;
+        }
+        if (!this.activeSessionClient?.getStatus().authorized) {
+          return;
+        }
         try {
           const sold = await this.activeSessionClient.sellContractEarly(pos.contractId, 0);
           soldFor = sold.soldFor;
         } catch {
-          // Retain estimated bid if WS sell failed
+          // Do not falsely close an open live Deriv contract if early resale was rejected
+          return;
         }
       }
 

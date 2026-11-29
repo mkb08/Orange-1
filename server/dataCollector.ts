@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ReconMetrics, TickPoint } from './windowClockAndMatrix.ts';
@@ -66,14 +67,26 @@ export class SyndicateDataCollector {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
 
-  constructor(dbPath: string = path.resolve(process.cwd(), 'data', 'notouch_syndicate.db')) {
-    this.dbPath = dbPath;
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  constructor(
+    dbPath: string = process.env.VERCEL
+      ? path.join(os.tmpdir(), 'notouch_syndicate.db')
+      : path.resolve(process.cwd(), 'data', 'notouch_syndicate.db'),
+  ) {
+    let resolvedPath = dbPath;
+    let db: DatabaseSync;
+    try {
+      if (resolvedPath !== ':memory:') {
+        fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+      }
+      db = new DatabaseSync(resolvedPath);
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA synchronous = NORMAL;');
+    } catch {
+      resolvedPath = ':memory:';
+      db = new DatabaseSync(':memory:');
     }
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.dbPath = resolvedPath;
+    this.db = db;
     this.initSchema();
   }
 

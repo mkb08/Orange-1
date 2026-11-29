@@ -245,9 +245,12 @@ export default function App() {
       const origin = event.origin || '';
       if (
         origin &&
+        origin !== window.location.origin &&
         !origin.endsWith('.run.app') &&
+        !origin.endsWith('.vercel.app') &&
+        !origin.endsWith('.e2b.app') &&
         !origin.includes('localhost') &&
-        origin !== window.location.origin
+        !origin.includes('127.0.0.1')
       ) {
         return;
       }
@@ -283,6 +286,23 @@ export default function App() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws?sessionId=${encodeURIComponent(sessionId)}`);
     wsRef.current = ws;
+    let opened = false;
+    let pollTimer: number | null = null;
+
+    ws.onopen = () => {
+      opened = true;
+    };
+
+    ws.onclose = () => {
+      // On serverless hosts (e.g. Vercel) where /ws upgrades aren't supported, poll /api/deriv/status periodically
+      if (!opened && pollTimer === null && !bridgeRef.current) {
+        pollTimer = window.setInterval(() => {
+          if (!bridgeRef.current) {
+            void fetchSessionSnapshot(sessionId);
+          }
+        }, 5_000);
+      }
+    };
 
     ws.onmessage = (event) => {
       try {
@@ -329,10 +349,11 @@ export default function App() {
     };
 
     return () => {
+      if (pollTimer !== null) window.clearInterval(pollTimer);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [sessionId]);
+  }, [sessionId, fetchSessionSnapshot]);
 
   const handleCancelOAuth = useCallback(() => {
     clearOAuthWatchers();
@@ -360,8 +381,19 @@ export default function App() {
       const { url } = await res.json();
       const popup = window.open(url, 'deriv_oauth_popup', 'width=600,height=720');
       if (!popup) {
+        // On top-level tabs where popups are blocked (e.g. mobile browsers), fall back to full-page OAuth redirect.
+        let isTopLevel = false;
+        try {
+          isTopLevel = window.self === window.top;
+        } catch {
+          isTopLevel = false;
+        }
+        if (isTopLevel) {
+          window.location.assign(url);
+          return;
+        }
         setConnectingOAuth(false);
-        setOauthError('Popup blocked by browser. Allow popups or use the Paste OAuth Redirect URL Fallback below.');
+        setOauthError('Popup blocked by browser. Allow popups or use the PAT / Callback Fallback below.');
         return;
       }
 
@@ -391,35 +423,14 @@ export default function App() {
         return false;
       };
 
+      // Note: Do NOT abort polling when popup.closed flips true — auth.deriv.com sends
+      // Cross-Origin-Opener-Policy: same-origin, which causes browsers (especially mobile Chrome)
+      // to report popup.closed === true immediately while the user is still logging in.
       const pollTimer = window.setInterval(() => {
         if (!finished) {
           void pollStatus();
         }
       }, 1200);
-
-      const closeWatcher = window.setInterval(() => {
-        if (finished) return;
-        let isClosed = false;
-        try {
-          isClosed = popup.closed;
-        } catch {
-          isClosed = false;
-        }
-        if (isClosed) {
-          window.clearInterval(closeWatcher);
-          window.setTimeout(async () => {
-            if (finished) return;
-            const resolved = await pollStatus();
-            if (!resolved && !finished) {
-              clearOAuthWatchers();
-              setConnectingOAuth(false);
-              setOauthError(
-                `Deriv sign-in window closed before returning to ${redirectUri}. Ensure this exact Callback URI is added in developers.deriv.com, or paste a Deriv API Token below.`,
-              );
-            }
-          }, 600);
-        }
-      }, 450);
 
       const timeoutTimer = window.setTimeout(() => {
         if (finished) return;
@@ -428,12 +439,11 @@ export default function App() {
         setOauthError(
           `Deriv OAuth timed out waiting for ${redirectUri}. Ensure this Callback URI is registered in developers.deriv.com or paste the callback URL / API token below.`,
         );
-      }, 120_000);
+      }, 180_000);
 
       oauthCleanupRef.current = () => {
         finished = true;
         window.clearInterval(pollTimer);
-        window.clearInterval(closeWatcher);
         window.clearTimeout(timeoutTimer);
       };
     } catch (err) {
@@ -488,13 +498,19 @@ export default function App() {
 
     if (bridgeRef.current) {
       const snap = await bridgeRef.current.switchAccount(loginId);
+      if (data.sessionId && typeof data.sessionId === 'string') {
+        setSessionId(data.sessionId);
+      }
       setDerivStatus(snap.status);
       setOpenContracts(snap.openContracts);
       setRecentTransactions(snap.recentTransactions);
-      await syncBridgeToServer(sessionId, snap);
+      await syncBridgeToServer(data.sessionId || sessionId, snap);
       return;
     }
 
+    if (data.sessionId && typeof data.sessionId === 'string') {
+      setSessionId(data.sessionId);
+    }
     setDerivStatus(data.status);
     if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
     if (Array.isArray(data.recentTransactions)) setRecentTransactions(data.recentTransactions);

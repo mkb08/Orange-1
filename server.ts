@@ -4,7 +4,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { WebSocketServer, type WebSocket as WsClient } from 'ws';
 import { Type } from '@google/genai';
 import { appConfig } from './server/config.ts';
@@ -14,10 +13,11 @@ import {
   buildDerivPkceOAuthUrl,
   computeFptSurvivalProbability,
   computeNotouchExpectedValue,
+  type DerivAuthMode,
+  type DerivLinkedAccount,
   DerivOAuthAndWsClient,
   exchangeDerivPkceToken,
   generatePkcePair,
-  isLegacyNumericAppId,
   parseDerivOAuthFallbackInput,
   parseDerivOAuthParams,
 } from './server/derivOauthAndWs.ts';
@@ -84,10 +84,114 @@ function extractBearerToken(req: Request): string | null {
   return null;
 }
 
-function getOrCreateSession(requestedSessionId?: string | null): SessionContext {
-  if (requestedSessionId && sessions.has(requestedSessionId)) {
-    const existing = sessions.get(requestedSessionId)!;
+const SESSION_SEAL_KEY = crypto
+  .createHash('sha256')
+  .update(
+    process.env.SESSION_SECRET ||
+      process.env.DERIV_SESSION_SECRET ||
+      appConfig.deriv.oauthClientSecret ||
+      appConfig.deriv.oauthClientId ||
+      'orange-1-deriv-session-key',
+  )
+  .digest();
+
+function sealJsonToken(prefix: string, payload: unknown): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_SEAL_KEY, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${prefix}.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealJsonToken<T>(prefix: string, token: string): T | null {
+  if (!token.startsWith(`${prefix}.`)) return null;
+  const parts = token.split('.');
+  if (parts.length !== 4) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const encrypted = Buffer.from(parts[3], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', SESSION_SEAL_KEY, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+    return JSON.parse(decrypted.toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+interface SealedSessionPayload {
+  sid: string;
+  am: DerivAuthMode;
+  bt: string | null;
+  al: string | null;
+  ac: string | null;
+  ab: number | null;
+  fb: boolean;
+  accs: DerivLinkedAccount[];
+}
+
+function exportSessionToken(ctx: SessionContext): string {
+  if (!process.env.VERCEL) {
+    return ctx.sessionId;
+  }
+  const creds = ctx.derivClient.getBridgeCredentials();
+  const status = ctx.derivClient.getStatus();
+  const sealed = sealJsonToken('sess1', {
+    sid: ctx.sessionId,
+    am: creds.authMode,
+    bt: creds.bearerToken,
+    al: status.activeLoginId,
+    ac: status.activeCurrency,
+    ab: status.activeBalance,
+    fb: status.wsFallbackRequired,
+    accs: creds.accounts.slice(0, 10),
+  } satisfies SealedSessionPayload);
+  sessions.set(sealed, ctx);
+  return sealed;
+}
+
+function resolveSession(token?: string | null): SessionContext | null {
+  if (!token) return null;
+  if (sessions.has(token)) {
+    const existing = sessions.get(token)!;
     existing.lastActiveAt = Date.now();
+    return existing;
+  }
+  const unpacked = unsealJsonToken<SealedSessionPayload>('sess1', token);
+  if (!unpacked || !unpacked.sid) return null;
+  if (sessions.has(unpacked.sid)) {
+    const existing = sessions.get(unpacked.sid)!;
+    existing.lastActiveAt = Date.now();
+    sessions.set(token, existing);
+    return existing;
+  }
+  const derivClient = new DerivOAuthAndWsClient();
+  derivClient.restoreStatelessSession({
+    authMode: unpacked.am,
+    bearerToken: unpacked.bt,
+    activeLoginId: unpacked.al,
+    activeCurrency: unpacked.ac,
+    activeBalance: unpacked.ab,
+    accounts: Array.isArray(unpacked.accs) ? unpacked.accs : [],
+    wsFallbackRequired: unpacked.fb,
+  });
+  const ctx: SessionContext = {
+    sessionId: unpacked.sid,
+    derivClient,
+    createdAt: Date.now(),
+    lastActiveAt: Date.now(),
+  };
+  sessions.set(unpacked.sid, ctx);
+  sessions.set(token, ctx);
+  attachSessionBroadcasts(ctx);
+  return ctx;
+}
+
+function getOrCreateSession(requestedSessionId?: string | null): SessionContext {
+  const existing = resolveSession(requestedSessionId);
+  if (existing) {
     return existing;
   }
   const sessionId = crypto.randomBytes(24).toString('hex');
@@ -126,12 +230,11 @@ function attachSessionBroadcasts(ctx: SessionContext): void {
 
 function requireSession(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
-  if (!token || !sessions.has(token)) {
+  const ctx = resolveSession(token);
+  if (!ctx) {
     res.status(401).json({ error: 'Deriv session not connected. Sign in with Deriv or submit an OAuth fallback first.' });
     return;
   }
-  const ctx = sessions.get(token)!;
-  ctx.lastActiveAt = Date.now();
   (req as Request & { sessionCtx: SessionContext }).sessionCtx = ctx;
   next();
 }
@@ -143,7 +246,7 @@ function safeJsonForHtml(value: unknown): string {
     .replace(/&/g, '\\u0026');
 }
 
-async function startServer(): Promise<void> {
+export function createExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
@@ -152,9 +255,10 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       phase: 4,
-      appId: appConfig.deriv.appId,
+      appId: appConfig.deriv.oauthClientId || appConfig.deriv.appId,
       redirectUri: appConfig.deriv.redirectUri,
       windowSeconds: appConfig.windowDoctrine.windowSeconds,
+      vercel: Boolean(process.env.VERCEL),
     });
   });
 
@@ -178,6 +282,13 @@ async function startServer(): Promise<void> {
     pkceFallback?: PkceBrowserFallbackPayload;
   }
 
+  interface SealedPkceState {
+    n: string;
+    v: string;
+    r: string;
+    t: number;
+  }
+
   const pendingOAuthHandshakes = new Map<string, PendingOAuthHandshake>();
 
   const pruneHandshakes = () => {
@@ -187,16 +298,55 @@ async function startServer(): Promise<void> {
     }
   };
 
-  const resolveHandshakeTarget = (stateNonce?: string | null): PendingOAuthHandshake | null => {
+  const resolveHandshakeTarget = (
+    stateNonce?: string | null,
+    options?: { strictState?: boolean },
+  ): PendingOAuthHandshake | null => {
     pruneHandshakes();
-    if (stateNonce && pendingOAuthHandshakes.has(stateNonce)) {
-      return pendingOAuthHandshakes.get(stateNonce)!;
+    if (stateNonce) {
+      if (pendingOAuthHandshakes.has(stateNonce)) {
+        return pendingOAuthHandshakes.get(stateNonce)!;
+      }
+      // Stateless AES-256-GCM PKCE state verification (works across Vercel cold starts / multiple instances)
+      const unpacked = unsealJsonToken<SealedPkceState>('pkce1', stateNonce);
+      if (unpacked && unpacked.n && unpacked.v && unpacked.r && Date.now() - unpacked.t <= 15 * 60_000) {
+        if (pendingOAuthHandshakes.has(unpacked.n)) {
+          return pendingOAuthHandshakes.get(unpacked.n)!;
+        }
+        const restored: PendingOAuthHandshake = {
+          nonce: unpacked.n,
+          createdAt: unpacked.t,
+          codeVerifier: unpacked.v,
+          redirectUri: unpacked.r,
+          completed: false,
+        };
+        pendingOAuthHandshakes.set(unpacked.n, restored);
+        pendingOAuthHandshakes.set(stateNonce, restored);
+        return restored;
+      }
+      return null;
+    }
+    if (options?.strictState) {
+      return null;
     }
     const recentCutoff = Date.now() - 180_000;
     const active = Array.from(pendingOAuthHandshakes.values()).filter(
       (h) => !h.completed && h.createdAt >= recentCutoff,
     );
     return active.length === 1 ? active[0] : null;
+  };
+
+  const resolveRequestOrigin = (req: Request): string | null => {
+    const rawHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    if (!rawHost) return null;
+    const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'https';
+    try {
+      const parsed = new URL(`${proto}://${rawHost}`);
+      return parsed.origin;
+    } catch {
+      return null;
+    }
   };
 
   const isRestEdgeBlocked = (errMsg: string): boolean => {
@@ -221,30 +371,65 @@ async function startServer(): Promise<void> {
         : crypto.randomBytes(16).toString('hex');
 
     let redirectUri = appConfig.deriv.redirectUri;
-    if (
-      requestedOrigin &&
-      (requestedOrigin.startsWith('https://') || requestedOrigin.startsWith('http://localhost'))
-    ) {
-      try {
-        const parsed = new URL(requestedOrigin);
-        if (parsed.hostname.endsWith('.run.app') || parsed.hostname === 'localhost') {
-          redirectUri = `${parsed.origin}/auth/callback`;
+    if (!appConfig.deriv.hasExplicitRedirectUri) {
+      const reqOrigin = resolveRequestOrigin(req);
+      const reqHost = reqOrigin ? new URL(reqOrigin).host : null;
+      let derivedOrigin: string | null = null;
+
+      if (
+        requestedOrigin &&
+        (requestedOrigin.startsWith('https://') ||
+          requestedOrigin.startsWith('http://localhost') ||
+          requestedOrigin.startsWith('http://127.0.0.1'))
+      ) {
+        try {
+          const parsed = new URL(requestedOrigin);
+          if (
+            (reqHost && parsed.host === reqHost) ||
+            parsed.hostname.endsWith('.run.app') ||
+            parsed.hostname.endsWith('.vercel.app') ||
+            parsed.hostname.endsWith('.e2b.app') ||
+            parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1'
+          ) {
+            derivedOrigin = parsed.origin;
+          }
+        } catch {
+          derivedOrigin = null;
         }
-      } catch {
-        // Fallback to configured redirectUri
+      }
+
+      if (!derivedOrigin && reqOrigin) {
+        derivedOrigin = reqOrigin;
+      }
+
+      if (derivedOrigin) {
+        redirectUri = `${derivedOrigin}/auth/callback`;
       }
     }
 
-    const useLegacy = isLegacyNumericAppId(appConfig.deriv.appId) && req.query.flow !== 'pkce';
+    const oauthClientId = appConfig.deriv.oauthClientId || appConfig.deriv.appId;
+    // Deriv deprecated legacy oauth.deriv.com/oauth2/authorize (301s to home.deriv.com 404).
+    // Always use official OAuth 2.0 + PKCE (auth.deriv.com/oauth2/auth) unless flow=legacy is explicitly requested.
+    const useLegacy = req.query.flow === 'legacy';
     const pkce = generatePkcePair();
+    const createdAt = Date.now();
+    const oauthState = sealJsonToken('pkce1', {
+      n: requestedNonce,
+      v: pkce.codeVerifier,
+      r: redirectUri,
+      t: createdAt,
+    } satisfies SealedPkceState);
 
-    pendingOAuthHandshakes.set(requestedNonce, {
+    const handshake: PendingOAuthHandshake = {
       nonce: requestedNonce,
-      createdAt: Date.now(),
+      createdAt,
       codeVerifier: pkce.codeVerifier,
       redirectUri,
       completed: false,
-    });
+    };
+    pendingOAuthHandshakes.set(requestedNonce, handshake);
+    pendingOAuthHandshakes.set(oauthState, handshake);
 
     const url = useLegacy
       ? buildDerivOAuthUrl({
@@ -253,16 +438,16 @@ async function startServer(): Promise<void> {
           legacy: true,
         })
       : buildDerivPkceOAuthUrl({
-          clientId: appConfig.deriv.appId,
+          clientId: oauthClientId,
           redirectUri,
           scope: appConfig.deriv.oauthScopes,
-          state: requestedNonce,
+          state: oauthState,
           codeChallenge: pkce.codeChallenge,
         });
 
     res.json({
       url,
-      appId: appConfig.deriv.appId,
+      appId: oauthClientId,
       redirectUri,
       nonce: requestedNonce,
       flow: useLegacy ? 'legacy_oauth' : 'oauth2_pkce',
@@ -330,15 +515,18 @@ async function startServer(): Promise<void> {
 
     // Modern OAuth 2.0 PKCE Code Exchange
     if (pkceCode) {
-      const targetHandshake = resolveHandshakeTarget(stateNonce);
+      const targetHandshake = resolveHandshakeTarget(stateNonce, { strictState: Boolean(stateNonce) });
       if (!targetHandshake || !targetHandshake.codeVerifier) {
-        const msg = 'PKCE session state expired or missing. Click Sign in with Deriv again.';
+        const msg = stateNonce
+          ? 'PKCE OAuth state mismatch or expired session. Click Sign in with Deriv again.'
+          : 'PKCE session state expired or missing. Click Sign in with Deriv again.';
         const errPayload = safeJsonForHtml({ type: 'DERIV_OAUTH_ERROR', error: msg });
         res.status(400).type('html').send(`<!doctype html>
 <html>
   <head><meta charset="utf-8" /><title>Deriv PKCE State Missing</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#fca5a5;">
     <p>${msg}</p>
+    <p><a href="/" style="color:#93c5fd;">Return to NOTOUCH Syndicate</a></p>
     <script>
       try {
         var bc = new BroadcastChannel('deriv_oauth_sync');
@@ -353,23 +541,27 @@ async function startServer(): Promise<void> {
       }
 
       const redirectUriUsed = targetHandshake.redirectUri || appConfig.deriv.redirectUri;
+      const oauthClientId = appConfig.deriv.oauthClientId || appConfig.deriv.appId;
       const ctx = getOrCreateSession(null);
 
       try {
         const tokenRes = await exchangeDerivPkceToken({
           code: pkceCode,
           codeVerifier: targetHandshake.codeVerifier,
-          clientId: appConfig.deriv.appId,
+          clientId: oauthClientId,
+          clientSecret: appConfig.deriv.oauthClientSecret || undefined,
           redirectUri: redirectUriUsed,
         });
         const status = await ctx.derivClient.ingestOAuthBearerToken(tokenRes.accessToken, undefined, 'oauth_bearer');
+        const clientSessionId = exportSessionToken(ctx);
         targetHandshake.completed = true;
-        targetHandshake.sessionId = ctx.sessionId;
+        targetHandshake.sessionId = clientSessionId;
         targetHandshake.status = status;
 
+        const returnHref = `/?deriv_session=${encodeURIComponent(clientSessionId)}`;
         const payload = safeJsonForHtml({
           type: 'DERIV_OAUTH_SUCCESS',
-          sessionId: ctx.sessionId,
+          sessionId: clientSessionId,
           status,
         });
         res.status(200).type('html').send(`<!doctype html>
@@ -377,18 +569,25 @@ async function startServer(): Promise<void> {
   <head><meta charset="utf-8" /><title>Deriv Connected</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#f8fafc;">
     <h2 style="margin:0 0 8px 0;font-size:18px;">Deriv Authorization Succeeded</h2>
-    <p style="margin:0;color:#cbd5e1;font-size:14px;">Connected ${status.accounts.length} account(s) (${status.activeLoginId || ''}). Returning to NOTOUCH Syndicate...</p>
+    <p style="margin:0 0 12px 0;color:#cbd5e1;font-size:14px;">Connected ${status.accounts.length} account(s) (${status.activeLoginId || ''}). Returning to NOTOUCH Syndicate...</p>
+    <p style="margin:0;font-size:14px;"><a href="${returnHref}" style="color:#6ee7b7;font-weight:600;">Continue to NOTOUCH Syndicate</a></p>
     <script>
       (function () {
         var payload = ${payload};
+        var returnHref = ${safeJsonForHtml(returnHref)};
         try {
           var bc = new BroadcastChannel('deriv_oauth_sync');
           bc.postMessage(payload);
           bc.close();
         } catch (e) {}
         if (window.opener) {
-          window.opener.postMessage(payload, '*');
-          window.close();
+          try { window.opener.postMessage(payload, '*'); } catch (e) {}
+          try { window.close(); } catch (e) {}
+        } else {
+          try { window.close(); } catch (e) {}
+          window.setTimeout(function () {
+            window.location.replace(returnHref);
+          }, 600);
         }
       })();
     </script>
@@ -401,7 +600,7 @@ async function startServer(): Promise<void> {
           const pkceFallback: PkceBrowserFallbackPayload = {
             code: pkceCode,
             codeVerifier: targetHandshake.codeVerifier,
-            clientId: appConfig.deriv.appId,
+            clientId: oauthClientId,
             redirectUri: redirectUriUsed,
             state: stateNonce,
           };
@@ -416,7 +615,7 @@ async function startServer(): Promise<void> {
   <head><meta charset="utf-8" /><title>Completing Deriv PKCE Handshake</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#f8fafc;">
     <h2 style="margin:0 0 8px 0;font-size:18px;">Handing Off PKCE Token Exchange to Browser...</h2>
-    <p style="margin:0;color:#cbd5e1;font-size:14px;">Authorization code captured. Completing token exchange directly from your browser.</p>
+    <p style="margin:0;color:#cbd5e1;font-size:14px;">Authorization code captured. Switch back to NOTOUCH Syndicate if this window does not close automatically.</p>
     <script>
       (function () {
         var payload = ${payload};
@@ -426,8 +625,8 @@ async function startServer(): Promise<void> {
           bc.close();
         } catch (e) {}
         if (window.opener) {
-          window.opener.postMessage(payload, '*');
-          window.close();
+          try { window.opener.postMessage(payload, '*'); } catch (e) {}
+          try { window.close(); } catch (e) {}
         }
       })();
     </script>
@@ -519,16 +718,18 @@ async function startServer(): Promise<void> {
     const ctx = getOrCreateSession(null);
     try {
       const status = await ctx.derivClient.ingestOAuthAccounts(accounts);
+      const clientSessionId = exportSessionToken(ctx);
       const targetHandshake = resolveHandshakeTarget(stateNonce);
       if (targetHandshake) {
         targetHandshake.completed = true;
-        targetHandshake.sessionId = ctx.sessionId;
+        targetHandshake.sessionId = clientSessionId;
         targetHandshake.status = status;
       }
 
+      const returnHref = `/?deriv_session=${encodeURIComponent(clientSessionId)}`;
       const payload = safeJsonForHtml({
         type: 'DERIV_OAUTH_SUCCESS',
-        sessionId: ctx.sessionId,
+        sessionId: clientSessionId,
         status,
       });
       res.status(200).type('html').send(`<!doctype html>
@@ -536,18 +737,25 @@ async function startServer(): Promise<void> {
   <head><meta charset="utf-8" /><title>Deriv Connected</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#f8fafc;">
     <h2 style="margin:0 0 8px 0;font-size:18px;">Deriv Authorization Succeeded</h2>
-    <p style="margin:0;color:#cbd5e1;font-size:14px;">Connected ${status.accounts.length} account(s) (${status.activeLoginId || ''}). You may close this window and return to NOTOUCH Syndicate.</p>
+    <p style="margin:0 0 12px 0;color:#cbd5e1;font-size:14px;">Connected ${status.accounts.length} account(s) (${status.activeLoginId || ''}). Returning to NOTOUCH Syndicate...</p>
+    <p style="margin:0;font-size:14px;"><a href="${returnHref}" style="color:#6ee7b7;font-weight:600;">Continue to NOTOUCH Syndicate</a></p>
     <script>
       (function () {
         var payload = ${payload};
+        var returnHref = ${safeJsonForHtml(returnHref)};
         try {
           var bc = new BroadcastChannel('deriv_oauth_sync');
           bc.postMessage(payload);
           bc.close();
         } catch (e) {}
         if (window.opener) {
-          window.opener.postMessage(payload, '*');
-          window.close();
+          try { window.opener.postMessage(payload, '*'); } catch (e) {}
+          try { window.close(); } catch (e) {}
+        } else {
+          try { window.close(); } catch (e) {}
+          window.setTimeout(function () {
+            window.location.replace(returnHref);
+          }, 600);
         }
       })();
     </script>
@@ -596,8 +804,9 @@ async function startServer(): Promise<void> {
     const ctx = getOrCreateSession(existingSessionId);
     try {
       const status = await ctx.derivClient.ingestOAuthBearerToken(accessToken, rawAccounts, authMode);
+      const clientSessionId = exportSessionToken(ctx);
       res.json({
-        sessionId: ctx.sessionId,
+        sessionId: clientSessionId,
         appId: appConfig.deriv.appId,
         status,
         wsFallbackRequired: status.wsFallbackRequired,
@@ -628,18 +837,22 @@ async function startServer(): Promise<void> {
     try {
       let status;
       if (parsed.mode === 'pkce_callback' && parsed.pkceCode) {
-        const targetHandshake = resolveHandshakeTarget(parsed.pkceState || null);
+        const targetHandshake = resolveHandshakeTarget(parsed.pkceState || null, {
+          strictState: Boolean(parsed.pkceState),
+        });
         if (!targetHandshake?.codeVerifier) {
           throw new Error(
             'PKCE state verifier not found for that callback URL. Click "Sign in with Deriv" first, or paste a Deriv API Token instead.',
           );
         }
         const redirectUriUsed = targetHandshake.redirectUri || appConfig.deriv.redirectUri;
+        const oauthClientId = appConfig.deriv.oauthClientId || appConfig.deriv.appId;
         try {
           const tokenRes = await exchangeDerivPkceToken({
             code: parsed.pkceCode,
             codeVerifier: targetHandshake.codeVerifier,
-            clientId: appConfig.deriv.appId,
+            clientId: oauthClientId,
+            clientSecret: appConfig.deriv.oauthClientSecret || undefined,
             redirectUri: redirectUriUsed,
           });
           status = await ctx.derivClient.ingestOAuthBearerToken(tokenRes.accessToken, undefined, 'oauth_bearer');
@@ -651,7 +864,7 @@ async function startServer(): Promise<void> {
               pkceFallback: {
                 code: parsed.pkceCode,
                 codeVerifier: targetHandshake.codeVerifier,
-                clientId: appConfig.deriv.appId,
+                clientId: oauthClientId,
                 redirectUri: redirectUriUsed,
                 state: parsed.pkceState || targetHandshake.nonce,
               },
@@ -666,15 +879,16 @@ async function startServer(): Promise<void> {
         status = await ctx.derivClient.ingestRawTokens(parsed.rawTokens);
       }
 
+      const clientSessionId = exportSessionToken(ctx);
       const targetHandshake = resolveHandshakeTarget(parsed.pkceState || null);
       if (targetHandshake) {
         targetHandshake.completed = true;
-        targetHandshake.sessionId = ctx.sessionId;
+        targetHandshake.sessionId = clientSessionId;
         targetHandshake.status = status;
       }
 
       res.json({
-        sessionId: ctx.sessionId,
+        sessionId: clientSessionId,
         appId: appConfig.deriv.appId,
         mode: parsed.mode,
         status,
@@ -746,7 +960,9 @@ async function startServer(): Promise<void> {
     }
     try {
       const status = await ctx.derivClient.switchAccount(loginId);
+      const clientSessionId = exportSessionToken(ctx);
       res.json({
+        sessionId: clientSessionId,
         status,
         openContracts: ctx.derivClient.getOpenContracts(),
         recentTransactions: ctx.derivClient.getRecentTransactions(),
@@ -821,7 +1037,8 @@ async function startServer(): Promise<void> {
   // 5. Public Deriv NOTOUCH Market Scanner (active_symbols + contracts_for + concurrent proposals)
   app.get('/api/deriv/notouch/symbols', async (req, res) => {
     const bearer = extractBearerToken(req);
-    const client = bearer && sessions.has(bearer) ? sessions.get(bearer)!.derivClient : publicDerivClient;
+    const sessionCtx = resolveSession(bearer);
+    const client = sessionCtx ? sessionCtx.derivClient : publicDerivClient;
     try {
       const symbols = await client.getActiveNotouchSymbols(40);
       res.json({
@@ -840,7 +1057,8 @@ async function startServer(): Promise<void> {
 
   app.get('/api/deriv/notouch/scan', async (req, res) => {
     const bearer = extractBearerToken(req);
-    const client = bearer && sessions.has(bearer) ? sessions.get(bearer)!.derivClient : publicDerivClient;
+    const sessionCtx = resolveSession(bearer);
+    const client = sessionCtx ? sessionCtx.derivClient : publicDerivClient;
     const symbol = typeof req.query.symbol === 'string' && req.query.symbol.trim() ? req.query.symbol.trim() : 'R_100';
     const duration = Math.min(180, Math.max(1, Number.parseInt(String(req.query.duration || '3'), 10) || 3));
     const durationUnitRaw = String(req.query.durationUnit || 'm');
@@ -1090,7 +1308,7 @@ async function startServer(): Promise<void> {
   // 8. Phase 3: 20 Specialized NOTOUCH Quantitative Agents & Agent 16 Guardian
   app.get('/api/phase3/agents', (req, res) => {
     const bearer = extractBearerToken(req);
-    const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const sessionCtx = resolveSession(bearer);
     const snap = learningEngine.getStateSnapshot();
 
     const agents = TWENTY_AGENT_PROFILES.map((profile, idx) => ({
@@ -1109,7 +1327,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/phase3/debate', async (req, res) => {
     const bearer = extractBearerToken(req);
-    const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const sessionCtx = resolveSession(bearer);
 
     const symbol = typeof req.body?.symbol === 'string' && req.body.symbol.trim() ? req.body.symbol.trim() : 'R_100';
     const scenario = typeof req.body?.scenario === 'string' ? req.body.scenario : 'theta_compression';
@@ -1210,7 +1428,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/phase4/warroom/start', (req, res) => {
     const bearer = extractBearerToken(req);
-    const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const sessionCtx = resolveSession(bearer);
     const symbol = typeof req.body?.symbol === 'string' && req.body.symbol.trim() ? req.body.symbol.trim() : undefined;
     const scenario = (typeof req.body?.scenario === 'string' ? req.body.scenario : undefined) as WarRoomScenario | undefined;
     const executionMode = (req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX') as WarRoomExecutionMode;
@@ -1245,7 +1463,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/phase4/warroom/step', async (req, res) => {
     const bearer = extractBearerToken(req);
-    const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const sessionCtx = resolveSession(bearer);
     const requestedMode = req.body?.executionMode;
     if (requestedMode === 'LIVE_DERIV' && (!sessionCtx || !sessionCtx.derivClient.getStatus().authorized)) {
       res.status(400).json({
@@ -1276,7 +1494,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/phase4/warroom/simulate-cycle', async (req, res) => {
     const bearer = extractBearerToken(req);
-    const sessionCtx = bearer && sessions.has(bearer) ? sessions.get(bearer)! : null;
+    const sessionCtx = resolveSession(bearer);
     const requestedMode = req.body?.executionMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX';
     if (requestedMode === 'LIVE_DERIV' && (!sessionCtx || !sessionCtx.derivClient.getStatus().authorized)) {
       res.status(400).json({
@@ -1302,9 +1520,26 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Vite or static production build
+  return app;
+}
+
+let cachedVercelApp: express.Express | null = null;
+export function getExpressApp(): express.Express {
+  if (!cachedVercelApp) {
+    cachedVercelApp = createExpressApp();
+  }
+  return cachedVercelApp;
+}
+
+export default getExpressApp();
+
+async function startServer(): Promise<void> {
+  const app = getExpressApp();
+
+  // Vite or static production build (local / container server mode)
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1341,17 +1576,17 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (!sessionId || !sessions.has(sessionId)) {
+    const ctx = resolveSession(sessionId);
+    if (!ctx) {
       ws.send(JSON.stringify({ event: 'error', data: { message: 'Invalid or missing sessionId.' } }));
       ws.close();
       return;
     }
 
-    if (!sessionWsSubscribers.has(sessionId)) {
-      sessionWsSubscribers.set(sessionId, new Set());
+    if (!sessionWsSubscribers.has(ctx.sessionId)) {
+      sessionWsSubscribers.set(ctx.sessionId, new Set());
     }
-    sessionWsSubscribers.get(sessionId)!.add(ws);
-    const ctx = sessions.get(sessionId)!;
+    sessionWsSubscribers.get(ctx.sessionId)!.add(ws);
     ws.send(
       JSON.stringify({
         event: 'snapshot',
@@ -1364,7 +1599,7 @@ async function startServer(): Promise<void> {
     );
 
     ws.on('close', () => {
-      sessionWsSubscribers.get(sessionId)?.delete(ws);
+      sessionWsSubscribers.get(ctx.sessionId)?.delete(ws);
     });
   });
 
@@ -1373,7 +1608,14 @@ async function startServer(): Promise<void> {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isDirectEntry =
+  !process.env.VERCEL &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectEntry) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

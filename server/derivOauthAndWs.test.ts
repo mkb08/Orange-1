@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WebSocketServer } from 'ws';
 import {
   buildDerivOAuthUrl,
   buildDerivPkceOAuthUrl,
@@ -11,6 +12,7 @@ import {
   generatePkcePair,
   isLegacyNumericAppId,
   normalizeDerivOptionsAccountsPayload,
+  parseDerivDurationSpec,
   parseDerivOAuthFallbackInput,
   parseDerivOAuthParams,
 } from './derivOauthAndWs.ts';
@@ -44,11 +46,12 @@ test('buildDerivOAuthUrl uses modern PKCE endpoint for alphanumeric Client IDs a
     codeChallenge: pkce.codeChallenge,
   });
   const parsedModern = new URL(modernUrl);
-  assert.equal(parsedModern.origin, 'https://oauth.deriv.com');
-  assert.equal(parsedModern.pathname, '/oauth2/authorize');
+  assert.equal(parsedModern.origin, 'https://auth.deriv.com');
+  assert.equal(parsedModern.pathname, '/oauth2/auth');
   assert.equal(parsedModern.searchParams.get('response_type'), 'code');
   assert.equal(parsedModern.searchParams.get('client_id'), '356cSmE88svIoFbsec3K5');
   assert.equal(parsedModern.searchParams.get('redirect_uri'), 'https://example.run.app/auth/callback');
+  assert.equal(parsedModern.searchParams.get('scope'), 'trade');
   assert.equal(parsedModern.searchParams.get('code_challenge'), pkce.codeChallenge);
   assert.equal(parsedModern.searchParams.get('code_challenge_method'), 'S256');
   assert.equal(parsedModern.searchParams.get('state'), 'nonce-123');
@@ -200,4 +203,372 @@ test('DerivOAuthAndWsClient queues pendingRawTokens for browser bridge when serv
   assert.deepEqual(client.getPendingRawTokens(), ['a1-sample-token-12345']);
   client.disconnect();
 });
+
+test('parseDerivDurationSpec parses Deriv min/max contract duration strings', () => {
+  assert.deepEqual(parseDerivDurationSpec('2m'), { value: 2, unit: 'm', seconds: 120 });
+  assert.deepEqual(parseDerivDurationSpec('15s'), { value: 15, unit: 's', seconds: 15 });
+  assert.deepEqual(parseDerivDurationSpec('5t'), { value: 5, unit: 't', seconds: 10 });
+  assert.equal(parseDerivDurationSpec('invalid'), null);
+});
+
+test('DerivOAuthAndWsClient strictly complies with Deriv Options API v1 schemas for active_symbols, contracts_for, proposal, buy, open_contract, transaction, and sell', async () => {
+  const receivedRequests: Array<Record<string, unknown>> = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      receivedRequests.push(msg);
+      const reqId = msg.req_id;
+
+      if (msg.ping) {
+        socket.send(JSON.stringify({ msg_type: 'ping', ping: 'pong', req_id: reqId }));
+        return;
+      }
+
+      if (msg.active_symbols) {
+        if ('product_type' in msg) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'active_symbols',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: product_type' },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            msg_type: 'active_symbols',
+            req_id: reqId,
+            active_symbols: [
+              {
+                underlying_symbol: 'R_100',
+                underlying_symbol_name: 'Volatility 100 Index',
+                market: 'synthetic_index',
+                submarket: 'random_index',
+                pip_size: 0.01,
+                exchange_is_open: 1,
+                is_trading_suspended: 0,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (msg.contracts_for) {
+        if ('currency' in msg || 'product_type' in msg) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'contracts_for',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: currency, product_type' },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            msg_type: 'contracts_for',
+            req_id: reqId,
+            contracts_for: {
+              available: [
+                {
+                  contract_type: 'NOTOUCH',
+                  contract_display: 'Does Not Touch',
+                  expiry_type: 'intraday',
+                  min_contract_duration: '2m',
+                  max_contract_duration: '1d',
+                  barrier: '+2.50',
+                  market: 'synthetic_index',
+                  submarket: 'random_index',
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (msg.proposal) {
+        // Strict Options API v1 schema enforcement: symbol is forbidden; underlying_symbol is required.
+        if ('symbol' in msg) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: symbol' },
+            }),
+          );
+          return;
+        }
+        if (!('underlying_symbol' in msg)) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: underlying_symbol' },
+            }),
+          );
+          return;
+        }
+        if (msg.duration_unit === 's') {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'ContractCreationFailure', message: 'Trading is not offered for this duration.' },
+            }),
+          );
+          return;
+        }
+        // Reject too-tight barrier to verify matching-sign fallback (preserves LOWER '-' direction!)
+        if (msg.barrier === '-0.10') {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'ContractCreationFailure', message: 'Barrier is too close to spot.' },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal',
+            req_id: reqId,
+            proposal: {
+              id: 'prop-v1-abc12345678901234567890123456789',
+              ask_price: Number(msg.amount),
+              payout: Number((Number(msg.amount) * 1.24).toFixed(2)),
+              spot: 1125.4,
+              date_expiry: Math.floor(Date.now() / 1000) + 120,
+              longcode: 'Win payout if Volatility 100 Index does not touch spot - 2.50.',
+            },
+          }),
+        );
+        return;
+      }
+
+      if (msg.buy) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'buy',
+            req_id: reqId,
+            buy: {
+              contract_id: 77889901,
+              buy_price: 10.5,
+              payout: 13.02,
+              balance_after: 9989.5,
+              transaction_id: 55112233,
+            },
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            msg_type: 'transaction',
+            transaction: {
+              transaction_id: 55112233,
+              action: 'buy',
+              amount: -10.5,
+              balance: 9989.5,
+              contract_id: 77889901,
+              underlying_symbol: 'R_100',
+              transaction_time: Math.floor(Date.now() / 1000),
+            },
+          }),
+        );
+        return;
+      }
+
+      if (msg.proposal_open_contract) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal_open_contract',
+            req_id: reqId,
+            proposal_open_contract: {
+              contract_id: 77889901,
+              underlying_symbol: 'R_100',
+              contract_type: 'NOTOUCH',
+              buy_price: '10.50',
+              bid_price: '11.40',
+              payout: '13.02',
+              profit: '0.90',
+              profit_percentage: 8.57,
+              entry_spot: '1125.40',
+              current_spot: '1126.10',
+              barrier: '1122.90',
+              date_start: Math.floor(Date.now() / 1000),
+              date_expiry: Math.floor(Date.now() / 1000) + 120,
+              is_sold: 0,
+              is_valid_to_sell: 1,
+              status: 'open',
+              longcode: 'Does not touch 1122.90',
+            },
+          }),
+        );
+        return;
+      }
+
+      if (msg.sell) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'sell',
+            req_id: reqId,
+            sell: {
+              contract_id: 77889901,
+              sold_for: 11.4,
+              balance_after: 10000.9,
+              transaction_id: 55112244,
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  const client = new DerivOAuthAndWsClient({
+    appId: '356cSmE88svIoFbsec3K5',
+    wsUrl: `ws://127.0.0.1:${addr.port}/trading/v1/options/ws/demo`,
+  });
+
+  try {
+    // Mark client authorized as an Options API session
+    await client.ensureConnected();
+    (client as unknown as { authorized: boolean; authMode: string; activeLoginId: string; activeCurrency: string }).authorized = true;
+    (client as unknown as { authMode: string }).authMode = 'oauth_bearer';
+    (client as unknown as { activeLoginId: string }).activeLoginId = 'DOT90004580';
+    (client as unknown as { activeCurrency: string }).activeCurrency = 'USD';
+
+    const symbols = await client.getActiveNotouchSymbols(10);
+    assert.equal(symbols.length, 1);
+    assert.equal(symbols[0].symbol, 'R_100');
+    assert.equal(symbols[0].displayName, 'Volatility 100 Index');
+    assert.equal(symbols[0].pip, 0.01);
+
+    // Request with 60s (sub-minimum seconds!) and tight LOWER barrier -0.10:
+    // Client must send underlying_symbol (no symbol), convert 60s -> 2m per contracts_for,
+    // and preserve LOWER '-' sign (-2.50) when retrying barrier!
+    const quote = await client.getNotouchProposal({
+      symbol: 'R_100',
+      barrier: '-0.10',
+      duration: 60,
+      durationUnit: 's',
+      amount: 10.504,
+      basis: 'stake',
+    });
+
+    assert.equal(quote.id, 'prop-v1-abc12345678901234567890123456789');
+    assert.equal(quote.duration, 2);
+    assert.equal(quote.durationUnit, 'm');
+    assert.equal(quote.barrier, '-2.50');
+    assert.equal(quote.askPrice, 10.5);
+
+    const proposalReqs = receivedRequests.filter((r) => r.proposal === 1);
+    assert.ok(proposalReqs.length >= 1);
+    for (const pr of proposalReqs) {
+      assert.equal('symbol' in pr, false, 'Options API proposal must NEVER include symbol');
+      assert.equal(pr.underlying_symbol, 'R_100');
+    }
+
+    const bought = await client.buyNotouchContract(quote.id, quote.askPrice * 1.0234);
+    assert.equal(bought.contractId, 77889901);
+    assert.equal(bought.buyPrice, 10.5);
+    assert.equal(bought.payout, 13.02);
+    assert.equal(client.getStatus().activeBalance, 9989.5);
+
+    // Buy request price must be rounded to 2 decimal places
+    const buyReq = receivedRequests.find((r) => r.buy === quote.id);
+    assert.equal(buyReq?.price, 10.75);
+
+    // Open contract and transaction from Options API v1 fields must be parsed cleanly
+    const open = client.getOpenContracts();
+    assert.equal(open.length, 1);
+    assert.equal(open[0].symbol, 'R_100');
+    assert.equal(open[0].bidPrice, 11.4);
+    assert.equal(open[0].currentSpot, 1126.1);
+
+    const txs = client.getRecentTransactions();
+    assert.equal(txs.length, 1);
+    assert.equal(txs[0].symbol, 'R_100');
+    assert.equal(txs[0].balanceAfter, 9989.5);
+
+    const sold = await client.sellContractEarly(77889901, 0);
+    assert.equal(sold.soldFor, 11.4);
+    assert.equal(client.getStatus().activeBalance, 10000.9);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test('DerivOAuthAndWsClient sends legacy symbol (not underlying_symbol) on Legacy v3 WebSocket', async () => {
+  const receivedProposals: Array<Record<string, unknown>> = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const reqId = msg.req_id;
+      if (msg.ping) {
+        socket.send(JSON.stringify({ msg_type: 'ping', ping: 'pong', req_id: reqId }));
+        return;
+      }
+      if (msg.contracts_for) {
+        socket.send(JSON.stringify({ msg_type: 'contracts_for', req_id: reqId, contracts_for: { available: [] } }));
+        return;
+      }
+      if (msg.proposal) {
+        receivedProposals.push(msg);
+        if ('underlying_symbol' in msg) {
+          socket.send(
+            JSON.stringify({
+              msg_type: 'proposal',
+              req_id: reqId,
+              error: { code: 'InputValidationFailed', message: 'Input validation failed: underlying_symbol' },
+            }),
+          );
+          return;
+        }
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal',
+            req_id: reqId,
+            proposal: { id: 'legacy-prop-1', ask_price: 10, payout: 12.2, spot: 1000, date_expiry: 1_900_000_000 },
+          }),
+        );
+      }
+    });
+  });
+
+  const client = new DerivOAuthAndWsClient({
+    appId: '1089',
+    wsUrl: `ws://127.0.0.1:${addr.port}/websockets/v3`,
+  });
+
+  try {
+    const quote = await client.getNotouchProposal({
+      symbol: 'R_100',
+      barrier: '+3.00',
+      duration: 2,
+      durationUnit: 'm',
+      amount: 10,
+    });
+    assert.equal(quote.id, 'legacy-prop-1');
+    assert.equal(receivedProposals.length, 1);
+    assert.equal(receivedProposals[0].symbol, 'R_100');
+    assert.equal('underlying_symbol' in receivedProposals[0], false);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
 

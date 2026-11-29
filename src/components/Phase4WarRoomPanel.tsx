@@ -120,8 +120,10 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'TRADES' | 'AUTOPSY'>('ALL');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [wsSupported, setWsSupported] = useState(true);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const steppingRef = useRef(false);
 
   const loadState = useCallback(async () => {
     try {
@@ -144,12 +146,20 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
 
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let failedWithoutOpen = 0;
 
     const connectWs = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws?channel=warroom`);
       wsRef.current = ws;
+      let opened = false;
+
+      ws.onopen = () => {
+        opened = true;
+        failedWithoutOpen = 0;
+        setWsSupported(true);
+      };
 
       ws.onmessage = (event) => {
         try {
@@ -172,9 +182,16 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
       };
 
       ws.onclose = () => {
-        if (!closed) {
-          reconnectTimer = setTimeout(connectWs, 2000);
+        if (closed) return;
+        if (!opened) {
+          failedWithoutOpen += 1;
+          if (failedWithoutOpen >= 2) {
+            // Serverless deployment (e.g. Vercel): switch cleanly to HTTP stepping/polling
+            setWsSupported(false);
+            return;
+          }
         }
+        reconnectTimer = setTimeout(connectWs, 2000);
       };
     };
 
@@ -189,6 +206,35 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
       }
     };
   }, [loadState]);
+
+  // Serverless HTTP step loop fallback when inbound /ws is unavailable (e.g. Vercel)
+  useEffect(() => {
+    if (wsSupported || !state?.running) return;
+    const timer = window.setInterval(async () => {
+      if (steppingRef.current) return;
+      steppingRef.current = true;
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+        const res = await fetch('/api/phase4/warroom/step', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ symbol, scenario, executionMode, useLlm, deltaSec: 15 }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          setState(data);
+        } else if (data?.error) {
+          setError(data.error);
+        }
+      } catch {
+        // Ignore transient network blip
+      } finally {
+        steppingRef.current = false;
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [wsSupported, state?.running, sessionId, symbol, scenario, executionMode, useLlm]);
 
   const callAction = async (endpoint: string, body?: Record<string, unknown>) => {
     setBusy(true);

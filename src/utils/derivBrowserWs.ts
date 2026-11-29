@@ -40,7 +40,7 @@ export async function browserExchangeDerivPkceToken(
     code_verifier: params.codeVerifier,
     redirect_uri: params.redirectUri,
   });
-  const res = await fetch('https://oauth.deriv.com/oauth2/token', {
+  const res = await fetch('https://auth.deriv.com/oauth2/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: body.toString(),
@@ -210,6 +210,15 @@ export class DerivBrowserWsBridge {
     return this.appId;
   }
 
+  private isOptionsApi(): boolean {
+    return (
+      this.authMode === 'oauth_bearer' ||
+      this.authMode === 'pat' ||
+      this.currentWsUrl.includes('api.derivws.com') ||
+      this.currentWsUrl.includes('/trading/v1/options/')
+    );
+  }
+
   public getSnapshot(): BrowserBridgeState {
     const active = this.activeLoginId ? this.accounts.get(this.activeLoginId) : undefined;
     return {
@@ -244,8 +253,22 @@ export class DerivBrowserWsBridge {
   }
 
   public async connect(overrideUrl?: string): Promise<void> {
-    const targetUrl = overrideUrl || this.currentWsUrl;
+    let targetUrl = overrideUrl || this.currentWsUrl;
     if (this.ws && this.ws.readyState === WebSocket.OPEN && targetUrl === this.currentWsUrl) return;
+
+    // Mint a fresh single-use OTP URL before reconnecting an expired Options API socket
+    if (
+      !overrideUrl &&
+      (this.authMode === 'oauth_bearer' || this.authMode === 'pat') &&
+      this.activeLoginId &&
+      targetUrl.includes('otp=')
+    ) {
+      const token = this.bearerToken || this.accounts.get(this.activeLoginId)?.token;
+      if (token) {
+        const patAppId = this.authMode === 'pat' ? this.appId : undefined;
+        targetUrl = await browserRequestOtpWsUrl(token, this.activeLoginId, patAppId, this.sessionId);
+      }
+    }
 
     if (this.ws) {
       this.ws.close();
@@ -333,23 +356,37 @@ export class DerivBrowserWsBridge {
     const msgType = typeof payload.msg_type === 'string' ? payload.msg_type : undefined;
 
     if (msgType === 'balance' && payload.balance && typeof payload.balance === 'object') {
-      const bal = payload.balance as { balance?: number; currency?: string; loginid?: string };
-      if (typeof bal.balance === 'number') this.activeBalance = bal.balance;
+      const bal = payload.balance as { balance?: number | string; currency?: string; loginid?: string };
+      const parsedBal = Number(bal.balance);
+      if (bal.balance !== undefined && Number.isFinite(parsedBal)) this.activeBalance = parsedBal;
       if (typeof bal.currency === 'string') this.activeCurrency = bal.currency;
-      if (bal.loginid && this.accounts.has(bal.loginid)) {
-        this.accounts.get(bal.loginid)!.balance = bal.balance;
+      if (bal.loginid && this.accounts.has(bal.loginid) && Number.isFinite(parsedBal)) {
+        this.accounts.get(bal.loginid)!.balance = parsedBal;
       }
       this.emitUpdate();
     } else if (msgType === 'transaction' && payload.transaction && typeof payload.transaction === 'object') {
       const txRaw = payload.transaction as Record<string, unknown>;
-      if (typeof txRaw.transaction_id === 'number') {
+      const txId = Number(txRaw.transaction_id);
+      if (Number.isFinite(txId) && txId > 0) {
+        const rawBalAfter = txRaw.balance_after ?? txRaw.balance;
+        const parsedBalAfter = Number(rawBalAfter);
+        const balanceAfter = Number.isFinite(parsedBalAfter)
+          ? parsedBalAfter
+          : (this.activeBalance ?? 0);
+        const contractIdNum = Number(txRaw.contract_id);
+        const symbolStr =
+          typeof txRaw.underlying_symbol === 'string' && txRaw.underlying_symbol
+            ? txRaw.underlying_symbol
+            : typeof txRaw.symbol === 'string' && txRaw.symbol
+              ? txRaw.symbol
+              : undefined;
         const tx: DerivTransaction = {
-          transactionId: txRaw.transaction_id,
+          transactionId: txId,
           action: String(txRaw.action || ''),
           amount: Number(txRaw.amount || 0),
-          balanceAfter: Number(txRaw.balance_after || 0),
-          contractId: typeof txRaw.contract_id === 'number' ? txRaw.contract_id : undefined,
-          symbol: typeof txRaw.symbol === 'string' ? txRaw.symbol : undefined,
+          balanceAfter,
+          contractId: Number.isFinite(contractIdNum) && contractIdNum > 0 ? contractIdNum : undefined,
+          symbol: symbolStr,
           transactionTime: Number(txRaw.transaction_time || Math.floor(Date.now() / 1000)),
           longcode: typeof txRaw.longcode === 'string' ? txRaw.longcode : undefined,
         };
@@ -357,7 +394,9 @@ export class DerivBrowserWsBridge {
           tx,
           ...this.recentTransactions.filter((t) => t.transactionId !== tx.transactionId),
         ].slice(0, 100);
-        this.activeBalance = tx.balanceAfter;
+        if (Number.isFinite(parsedBalAfter)) {
+          this.activeBalance = parsedBalAfter;
+        }
         this.emitUpdate();
       }
     } else if (
@@ -366,21 +405,22 @@ export class DerivBrowserWsBridge {
       typeof payload.proposal_open_contract === 'object'
     ) {
       const poc = payload.proposal_open_contract as Record<string, unknown>;
-      if (typeof poc.contract_id === 'number') {
+      const contractIdNum = Number(poc.contract_id);
+      if (Number.isFinite(contractIdNum) && contractIdNum > 0) {
         const contract: DerivOpenContract = {
-          contractId: poc.contract_id,
-          symbol: String(poc.underlying || poc.symbol || ''),
+          contractId: contractIdNum,
+          symbol: String(poc.underlying_symbol || poc.underlying || poc.symbol || ''),
           contractType: String(poc.contract_type || 'NOTOUCH'),
-          buyPrice: Number(poc.buy_price || 0),
-          bidPrice: Number(poc.bid_price || 0),
-          payout: Number(poc.payout || 0),
-          profit: Number(poc.profit || 0),
-          profitPercentage: Number(poc.profit_percentage || 0),
-          entrySpot: Number(poc.entry_spot || 0),
-          currentSpot: Number(poc.current_spot || 0),
-          barrier: String(poc.barrier || ''),
-          dateStart: Number(poc.date_start || 0),
-          dateExpiry: Number(poc.date_expiry || 0),
+          buyPrice: Number(poc.buy_price ?? 0) || 0,
+          bidPrice: Number(poc.bid_price ?? 0) || 0,
+          payout: Number(poc.payout ?? 0) || 0,
+          profit: Number(poc.profit ?? 0) || 0,
+          profitPercentage: Number(poc.profit_percentage ?? 0) || 0,
+          entrySpot: Number(poc.entry_spot ?? 0) || 0,
+          currentSpot: Number(poc.current_spot ?? 0) || 0,
+          barrier: String(poc.barrier ?? ''),
+          dateStart: Number(poc.date_start ?? 0) || 0,
+          dateExpiry: Number(poc.date_expiry ?? 0) || 0,
           isSold: Boolean(poc.is_sold),
           isValidToSell: Boolean(poc.is_valid_to_sell),
           status: String(poc.status || 'open'),
@@ -506,7 +546,7 @@ export class DerivBrowserWsBridge {
       this.lastError = null;
 
       await Promise.allSettled([
-        this.sendRequest({ balance: 1, subscribe: 1, account: 'current' }),
+        this.sendRequest({ balance: 1, subscribe: 1 }),
         this.sendRequest({ transaction: 1, subscribe: 1 }),
         this.syncOpenContracts(),
       ]);
@@ -579,20 +619,27 @@ export class DerivBrowserWsBridge {
   }
 
   public async getActiveSymbols(): Promise<DerivSymbolItem[]> {
-    const resp = await this.sendRequest({ active_symbols: 'brief', product_type: 'basic' });
+    const reqBody: Record<string, unknown> = this.isOptionsApi()
+      ? { active_symbols: 'brief' }
+      : { active_symbols: 'brief', product_type: 'basic' };
+    const resp = await this.sendRequest(reqBody);
     const list = Array.isArray(resp.active_symbols) ? (resp.active_symbols as Array<Record<string, unknown>>) : [];
     return list
-      .filter((s) => Number(s.exchange_is_open) === 1)
-      .map((s) => ({
-        symbol: String(s.symbol || ''),
-        displayName: String(s.display_name || s.symbol || ''),
-        market: String(s.market || ''),
-        marketDisplayName: String(s.market_display_name || s.market || ''),
-        submarket: String(s.submarket || ''),
-        submarketDisplayName: String(s.submarket_display_name || s.submarket || ''),
-        pip: Number(s.pip || 0.01),
-        exchangeIsOpen: true,
-      }))
+      .filter((s) => Number(s.exchange_is_open) === 1 && Number(s.is_trading_suspended || 0) !== 1)
+      .map((s) => {
+        const sym = String(s.underlying_symbol || s.symbol || '');
+        return {
+          symbol: sym,
+          displayName: String(s.underlying_symbol_name || s.display_name || sym),
+          market: String(s.market || ''),
+          marketDisplayName: String(s.market_display_name || s.market || ''),
+          submarket: String(s.submarket || ''),
+          submarketDisplayName: String(s.submarket_display_name || s.submarket || ''),
+          pip: Number(s.pip_size ?? s.pip ?? 0.01),
+          exchangeIsOpen: true,
+        };
+      })
+      .filter((s) => s.symbol.length > 0)
       .slice(0, 40);
   }
 
@@ -603,11 +650,12 @@ export class DerivBrowserWsBridge {
     amount: number;
   }): Promise<{ proposals: NotouchProposalItem[]; note: string | null; latencyMs: number | null }> {
     const currency = this.activeCurrency || 'USD';
-    const cfResp = await this.sendRequest({
-      contracts_for: params.symbol,
-      currency,
-      product_type: 'basic',
-    });
+    const useOptionsApi = this.isOptionsApi();
+    const cfResp = await this.sendRequest(
+      useOptionsApi
+        ? { contracts_for: params.symbol }
+        : { contracts_for: params.symbol, currency, product_type: 'basic' },
+    );
     const available =
       ((cfResp.contracts_for as { available?: Array<Record<string, unknown>> } | undefined)?.available || []).filter(
         (c) => String(c.contract_type || '').toUpperCase() === 'NOTOUCH',
@@ -625,12 +673,14 @@ export class DerivBrowserWsBridge {
       new Set(
         available.flatMap((c) => {
           const out: string[] = [];
-          if (typeof c.barrier === 'string') out.push(c.barrier);
-          if (typeof c.high_barrier === 'string') out.push(c.high_barrier);
-          if (typeof c.low_barrier === 'string') out.push(c.low_barrier);
-          if (Array.isArray(c.barrier_choices)) {
-            for (const b of c.barrier_choices) {
-              if (typeof b === 'string') out.push(b);
+          if (typeof c.barrier === 'string' && c.barrier.trim()) out.push(c.barrier.trim());
+          if (typeof c.high_barrier === 'string' && c.high_barrier.trim()) out.push(c.high_barrier.trim());
+          if (typeof c.low_barrier === 'string' && c.low_barrier.trim()) out.push(c.low_barrier.trim());
+          for (const listCandidate of [c.available_barriers, c.barrier_choices]) {
+            if (Array.isArray(listCandidate)) {
+              for (const b of listCandidate) {
+                if (typeof b === 'string' && b.trim()) out.push(b.trim());
+              }
             }
           }
           return out;
@@ -638,21 +688,45 @@ export class DerivBrowserWsBridge {
       ),
     ).slice(0, 6);
 
-    const tauSec = params.durationUnit === 'm' ? params.duration * 60 : params.duration;
+    // Reconcile duration with intraday NOTOUCH min_contract_duration (e.g. 2m on synthetics)
+    let durationToUse = Math.max(1, Math.round(params.duration));
+    let durationUnitToUse: 't' | 's' | 'm' = params.durationUnit;
+    const intraday = available.find((c) => String(c.expiry_type || '') === 'intraday') || available[0];
+    const minMatch = /^(\d+)([tsmhd])$/i.exec(String(intraday?.min_contract_duration || ''));
+    if (minMatch && durationUnitToUse !== 't') {
+      const minVal = Number.parseInt(minMatch[1], 10);
+      const minUnit = minMatch[2].toLowerCase();
+      if (minUnit === 'm') {
+        if (durationUnitToUse === 's') {
+          durationToUse = Math.max(minVal, Math.ceil(durationToUse / 60));
+          durationUnitToUse = 'm';
+        } else if (durationUnitToUse === 'm' && durationToUse < minVal) {
+          durationToUse = minVal;
+        }
+      }
+    }
+
+    const amountRounded = Math.round(Math.max(0.35, params.amount) * 100) / 100;
+    const tauSec = durationUnitToUse === 'm' ? durationToUse * 60 : durationToUse;
     const settled = await Promise.allSettled(
-      barriers.map((barrier) =>
-        this.sendRequest({
+      barriers.map((barrier) => {
+        const req: Record<string, unknown> = {
           proposal: 1,
-          amount: params.amount,
+          amount: amountRounded,
           basis: 'stake',
           contract_type: 'NOTOUCH',
           currency,
-          symbol: params.symbol,
           barrier,
-          duration: params.duration,
-          duration_unit: params.durationUnit,
-        }),
-      ),
+          duration: durationToUse,
+          duration_unit: durationUnitToUse,
+        };
+        if (useOptionsApi) {
+          req.underlying_symbol = params.symbol;
+        } else {
+          req.symbol = params.symbol;
+        }
+        return this.sendRequest(req);
+      }),
     );
 
     const proposals: NotouchProposalItem[] = [];
@@ -661,9 +735,9 @@ export class DerivBrowserWsBridge {
       if (outcome.status !== 'fulfilled') continue;
       const prop = outcome.value.proposal as Record<string, unknown> | undefined;
       if (!prop || typeof prop.id !== 'string') continue;
-      const askPrice = Number(prop.ask_price || params.amount);
-      const payout = Number(prop.payout || 0);
-      const spot = Number(prop.spot || 0);
+      const askPrice = Number(prop.ask_price ?? amountRounded);
+      const payout = Number(prop.payout ?? 0);
+      const spot = Number(prop.spot ?? 0);
       const netProfit = Math.max(0, payout - askPrice);
       const breakEven = payout > 0 ? askPrice / payout : 1;
       const rel = Number(barriers[i]);
@@ -679,8 +753,8 @@ export class DerivBrowserWsBridge {
         symbol: params.symbol,
         barrier: barriers[i],
         barrierPrice: Number.isFinite(barrierPrice) ? barrierPrice : null,
-        duration: params.duration,
-        durationUnit: params.durationUnit,
+        duration: durationToUse,
+        durationUnit: durationUnitToUse,
         askPrice,
         payout,
         spot,
@@ -700,21 +774,35 @@ export class DerivBrowserWsBridge {
   }
 
   public async buyNotouch(proposalId: string, maxPrice: number): Promise<BrowserBridgeState> {
-    const resp = await this.sendRequest({ buy: proposalId, price: maxPrice });
+    const priceRounded = Math.round(Math.max(0.01, maxPrice) * 100) / 100;
+    const resp = await this.sendRequest({ buy: proposalId, price: priceRounded });
     const buy = resp.buy as Record<string, unknown> | undefined;
-    if (!buy || typeof buy.contract_id !== 'number') {
+    const contractId = Number(buy?.contract_id);
+    if (!buy || !Number.isFinite(contractId) || contractId <= 0) {
       throw new Error('Deriv buy response missing contract_id.');
+    }
+    const balAfter = Number(buy.balance_after);
+    if (buy.balance_after !== undefined && Number.isFinite(balAfter)) {
+      this.activeBalance = balAfter;
+      this.emitUpdate();
     }
     await this.sendRequest({
       proposal_open_contract: 1,
-      contract_id: buy.contract_id,
+      contract_id: contractId,
       subscribe: 1,
     }).catch(() => {});
     return this.getSnapshot();
   }
 
   public async sellEarly(contractId: number, minPrice = 0): Promise<BrowserBridgeState> {
-    await this.sendRequest({ sell: contractId, price: minPrice });
+    const priceRounded = minPrice > 0 ? Math.round(minPrice * 100) / 100 : 0;
+    const resp = await this.sendRequest({ sell: contractId, price: priceRounded });
+    const sell = resp.sell as Record<string, unknown> | undefined;
+    const balAfter = Number(sell?.balance_after);
+    if (sell && sell.balance_after !== undefined && Number.isFinite(balAfter)) {
+      this.activeBalance = balAfter;
+      this.emitUpdate();
+    }
     await this.syncOpenContracts().catch(() => {});
     return this.getSnapshot();
   }
