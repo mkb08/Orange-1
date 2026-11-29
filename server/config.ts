@@ -120,7 +120,7 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       fastGeminiModel: (env.GEMINI_FAST_MODEL || 'gemini-3.5-flash-lite').trim(),
       groqModel: (env.GROQ_MODEL || 'openai/gpt-oss-120b').trim(),
       groqFastModel: (env.GROQ_FAST_MODEL || 'openai/gpt-oss-20b').trim(),
-      nvidiaNimModel: (env.NVIDIA_NIM_MODEL || 'meta/llama-3.3-70b-instruct').trim(),
+      nvidiaNimModel: (env.NVIDIA_NIM_MODEL || 'openai/gpt-oss-20b').trim(),
       maxConcurrentCalls: 6,
       keyCooldownMs: 60_000,
       requestTimeoutMs: 25_000,
