@@ -1084,9 +1084,21 @@ export function createExpressApp(): express.Express {
         return;
       }
 
-      const candidateBarriers = Array.from(
-        new Set(offers.flatMap((o) => o.availableBarriers)),
-      ).slice(0, 6);
+      const targetExpiry =
+        durationUnit === 't' ? 'tick' : durationUnit === 'm' || durationUnit === 's' || durationUnit === 'h' ? 'intraday' : 'daily';
+      const matchingOffers = offers.filter((o) => o.expiryType === targetExpiry);
+      const sourceOffers = matchingOffers.length > 0 ? matchingOffers : offers;
+
+      const rawBarriers = Array.from(new Set(sourceOffers.flatMap((o) => o.availableBarriers)));
+      const expandedBarriers: string[] = [];
+      for (const b of rawBarriers) {
+        if (!expandedBarriers.includes(b)) expandedBarriers.push(b);
+        if ((b.startsWith('+') || b.startsWith('-')) && Number.isFinite(Number(b))) {
+          const mirror = b.startsWith('+') ? `-${b.slice(1)}` : `+${b.slice(1)}`;
+          if (!expandedBarriers.includes(mirror)) expandedBarriers.push(mirror);
+        }
+      }
+      const candidateBarriers = expandedBarriers.slice(0, 6);
 
       const specs = candidateBarriers.map((barrier) => ({
         symbol,
@@ -1161,42 +1173,133 @@ export function createExpressApp(): express.Express {
     res.json(brainRouter.getStatus());
   });
 
-  app.post('/api/brain/verify', async (_req, res) => {
-    try {
-      const result = await brainRouter.generateStructuredJson({
-        tier: 'fast',
-        systemInstruction:
-          'You are Agent 20 (Supreme Consensus Arbiter) verifying Phase 1 structured JSON output for a Deriv NOTOUCH trading system.',
-        prompt:
-          'Return a concise verification vote for Last-3-Minutes readiness on symbol R_100 with stance "READY", agentId 20, confidence 0.95, survivalEstimate 0.91, vetoTriggered false.',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            agentId: { type: Type.INTEGER },
-            stance: { type: Type.STRING },
-            confidence: { type: Type.NUMBER },
-            survivalEstimate: { type: Type.NUMBER },
-            rationale: { type: Type.STRING },
-            vetoTriggered: { type: Type.BOOLEAN },
-          },
-          required: ['agentId', 'stance', 'confidence', 'survivalEstimate', 'rationale', 'vetoTriggered'],
-        },
-      });
-      res.json({
-        ok: true,
-        provider: result.provider,
-        model: result.model,
-        keySlot: result.keySlot,
-        latencyMs: result.latencyMs,
-        data: result.data,
-      });
-    } catch (err) {
+  const handleBrainVerify = async (req: express.Request, res: express.Response) => {
+    const requestedProvider =
+      typeof req.query.provider === 'string' && ['gemini', 'groq', 'nvidia_nim'].includes(req.query.provider)
+        ? (req.query.provider as 'gemini' | 'groq' | 'nvidia_nim')
+        : undefined;
+    const verifyAll = req.query.all === '1' || req.query.all === 'true' || !requestedProvider;
+
+    const verifySchema = {
+      type: Type.OBJECT,
+      properties: {
+        agentId: { type: Type.INTEGER },
+        stance: { type: Type.STRING },
+        confidence: { type: Type.NUMBER },
+        survivalEstimate: { type: Type.NUMBER },
+        rationale: { type: Type.STRING },
+        vetoTriggered: { type: Type.BOOLEAN },
+      },
+      required: ['agentId', 'stance', 'confidence', 'survivalEstimate', 'rationale', 'vetoTriggered'],
+    };
+
+    const verifyPrompt =
+      'Return a concise JSON verification vote for Last-3-Minutes readiness on symbol R_100 with agentId 20, stance "READY", confidence 0.95, survivalEstimate 0.91, rationale (1 short sentence), and vetoTriggered false.';
+
+    const isValidVerifyPayload = (
+      data: unknown,
+    ): data is {
+      agentId: number;
+      stance: string;
+      confidence: number;
+      survivalEstimate: number;
+      rationale: string;
+      vetoTriggered: boolean;
+    } => {
+      if (!data || typeof data !== 'object') return false;
+      const d = data as Record<string, unknown>;
+      return (
+        typeof d.agentId === 'number' &&
+        typeof d.stance === 'string' &&
+        typeof d.confidence === 'number' &&
+        typeof d.survivalEstimate === 'number' &&
+        typeof d.rationale === 'string' &&
+        typeof d.vetoTriggered === 'boolean'
+      );
+    };
+
+    const status = brainRouter.getStatus();
+    if (status.totalKeys === 0) {
       res.status(503).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Brain router verification failed.',
+        error:
+          'No LLM API keys configured on server. Set GEMINI_API_KEYS, GROQ_API_KEYS, or NVIDIA_NIM_API_KEYS in server environment variables.',
       });
+      return;
     }
-  });
+
+    const targets = requestedProvider
+      ? [requestedProvider]
+      : verifyAll
+        ? status.configuredProviders
+        : [status.configuredProviders[0]];
+
+    const providers = await Promise.all(
+      targets.map(async (provider) => {
+        try {
+          const result = await brainRouter.generateStructuredJson({
+            tier: 'fast',
+            preferredProvider: provider,
+            systemInstruction:
+              'You are Agent 20 (Supreme Consensus Arbiter) verifying Phase 1 structured JSON output for a Deriv NOTOUCH trading system.',
+            prompt: verifyPrompt,
+            responseSchema: verifySchema,
+            validate: isValidVerifyPayload,
+          });
+          // Ensure the response actually came from this target provider (not a fallback)
+          const matchedTarget = result.provider === provider;
+          const targetSlot = brainRouter.getStatus().slots.find((s) => s.provider === provider);
+          return {
+            targetProvider: provider,
+            ok: matchedTarget,
+            provider: result.provider,
+            model: result.model,
+            keySlot: result.keySlot,
+            latencyMs: result.latencyMs,
+            data: result.data,
+            ...(matchedTarget
+              ? {}
+              : {
+                  error: `${provider} failed (${targetSlot?.lastError || 'unknown error'}) and fell back to ${result.provider}`,
+                }),
+          };
+        } catch (err) {
+          return {
+            targetProvider: provider,
+            ok: false,
+            provider,
+            error: err instanceof Error ? err.message : `${provider} verification failed.`,
+          };
+        }
+      }),
+    );
+
+    const primaryPass = providers.find((p) => p.ok && 'model' in p);
+    const allOk = providers.every((p) => p.ok);
+    if (!primaryPass || !('model' in primaryPass)) {
+      res.status(503).json({
+        ok: false,
+        allOk: false,
+        error: providers.map((p) => `${p.targetProvider}: ${p.error || 'failed'}`).join(' | '),
+        providers,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      allOk,
+      provider: primaryPass.provider,
+      model: primaryPass.model,
+      keySlot: primaryPass.keySlot,
+      latencyMs: primaryPass.latencyMs,
+      data: primaryPass.data,
+      providers,
+    });
+  };
+
+  app.post('/api/brain/verify', handleBrainVerify);
+  app.get('/api/brain/verify', handleBrainVerify);
 
   // 7. Phase 2: 5-Minute Window Chronometrist, 8D Matrix Tensor & CHIMERA-NT Self-Learning API
   const buildScenarioTicks = (

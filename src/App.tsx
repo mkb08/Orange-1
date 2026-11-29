@@ -614,6 +614,15 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         setBrainVerifyOutput(`Error: ${data.error}`);
+      } else if (Array.isArray(data.providers) && data.providers.length > 1) {
+        const summary = data.providers
+          .map((p: { targetProvider: string; ok: boolean; model?: string; latencyMs?: number; error?: string }) =>
+            p.ok
+              ? `${p.targetProvider} (${p.model}, ${p.latencyMs}ms): OK`
+              : `${p.targetProvider}: FAILED (${p.error || 'error'})`,
+          )
+          .join(' | ');
+        setBrainVerifyOutput(summary);
       } else {
         setBrainVerifyOutput(
           `${data.provider} (${data.model}, slot #${data.keySlot}, ${data.latencyMs}ms): ${JSON.stringify(data.data)}`,

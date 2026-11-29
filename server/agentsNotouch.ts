@@ -859,6 +859,21 @@ export async function conveneSyndicateDebate(
           'You are Agent 20 (Supreme Consensus Arbiter) of a 20-agent quantitative Deriv NOTOUCH trading syndicate operating inside the Last-3-Minutes window. Synthesize the 20 agent quantitative reports concisely in 2 sentences.',
         prompt: `Symbol: ${ctx.candidate.symbol} | Cell: ${ctx.candidate.cellKey} | Quant Verdict: ${verdict}\n${compactBrief}`,
         responseSchema: ARBITER_SYNTHESIS_SCHEMA,
+        validate: (d): d is {
+          consensusSummary: string;
+          agreesWithQuantVerdict: boolean;
+          topRiskFactor: string;
+          adjustedConfidence: number;
+        } => {
+          if (!d || typeof d !== 'object') return false;
+          const obj = d as Record<string, unknown>;
+          return (
+            typeof obj.consensusSummary === 'string' &&
+            obj.consensusSummary.trim().length > 0 &&
+            typeof obj.topRiskFactor === 'string' &&
+            typeof obj.agreesWithQuantVerdict === 'boolean'
+          );
+        },
       });
 
       llmSynthesis = {

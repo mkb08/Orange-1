@@ -288,37 +288,66 @@ export class CognitiveBrainRouter {
       provider === 'groq'
         ? 'https://api.groq.com/openai/v1/chat/completions'
         : 'https://integrate.api.nvidia.com/v1/chat/completions';
-    const model = provider === 'groq' ? appConfig.llm.groqModel : appConfig.llm.nvidiaNimModel;
+    const model =
+      provider === 'groq'
+        ? request.tier === 'fast'
+          ? appConfig.llm.groqFastModel
+          : appConfig.llm.groqModel
+        : appConfig.llm.nvidiaNimModel;
+
+    const schemaHint = request.responseSchema
+      ? `\nYou MUST return a single valid JSON object matching this exact schema (preserve exact property names): ${JSON.stringify(request.responseSchema)}`
+      : '\nReturn a single valid JSON object only.';
+
+    const buildPayload = (includeResponseFormat: boolean) => ({
+      model,
+      messages: [
+        { role: 'system', content: `${request.systemInstruction}${schemaHint}` },
+        { role: 'user', content: request.prompt },
+      ],
+      ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+      temperature: 0.1,
+      max_tokens: 1024,
+    });
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), appConfig.llm.requestTimeoutMs);
     try {
-      const res = await fetch(endpoint, {
+      let res = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: `${request.systemInstruction}\nReturn valid JSON only.` },
-            { role: 'user', content: request.prompt },
-          ],
-          response_format: { type: 'json_object' },
-          temperature: 0.1,
-        }),
+        body: JSON.stringify(buildPayload(true)),
         signal: controller.signal,
       });
 
+      if (res.status === 400) {
+        const firstErr = await res.text().catch(() => '');
+        if (/response_format|json_object/i.test(firstErr)) {
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(buildPayload(false)),
+            signal: controller.signal,
+          });
+        } else {
+          throw new Error(`${provider} HTTP 400: ${firstErr.slice(0, 220)}`);
+        }
+      }
+
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
-        throw new Error(`${provider} HTTP ${res.status}: ${bodyText.slice(0, 200)}`);
+        throw new Error(`${provider} HTTP ${res.status}: ${bodyText.slice(0, 220)}`);
       }
       const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
       };
-      const rawText = data.choices?.[0]?.message?.content || '';
+      const rawText = (data.choices?.[0]?.message?.content || '').trim();
       return { rawText, model };
     } finally {
       clearTimeout(timeout);

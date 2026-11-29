@@ -41,6 +41,7 @@ export interface AppConfig {
     primaryGeminiModel: string;
     fastGeminiModel: string;
     groqModel: string;
+    groqFastModel: string;
     nvidiaNimModel: string;
     maxConcurrentCalls: number;
     keyCooldownMs: number;
@@ -113,12 +114,13 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     llm: {
       geminiKeys: parseApiKeyList(env.GEMINI_API_KEY, env.GEMINI_API_KEYS),
-      groqKeys: parseApiKeyList(env.GROQ_API_KEYS),
-      nvidiaNimKeys: parseApiKeyList(env.NVIDIA_NIM_API_KEYS),
-      primaryGeminiModel: 'gemini-4-hydrogen',
-      fastGeminiModel: 'gemini-3.1-flash-lite',
-      groqModel: 'llama-3.3-70b-versatile',
-      nvidiaNimModel: 'meta/llama-3.3-70b-instruct',
+      groqKeys: parseApiKeyList(env.GROQ_API_KEY, env.GROQ_API_KEYS),
+      nvidiaNimKeys: parseApiKeyList(env.NVIDIA_NIM_API_KEY, env.NVIDIA_API_KEY, env.NVIDIA_NIM_API_KEYS),
+      primaryGeminiModel: (env.GEMINI_PRIMARY_MODEL || 'gemini-3.8-flash').trim(),
+      fastGeminiModel: (env.GEMINI_FAST_MODEL || 'gemini-3.5-flash-lite').trim(),
+      groqModel: (env.GROQ_MODEL || 'openai/gpt-oss-120b').trim(),
+      groqFastModel: (env.GROQ_FAST_MODEL || 'openai/gpt-oss-20b').trim(),
+      nvidiaNimModel: (env.NVIDIA_NIM_MODEL || 'meta/llama-3.3-70b-instruct').trim(),
       maxConcurrentCalls: 6,
       keyCooldownMs: 60_000,
       requestTimeoutMs: 25_000,
