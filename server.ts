@@ -138,15 +138,21 @@ function exportSessionToken(ctx: SessionContext): string {
   }
   const creds = ctx.derivClient.getBridgeCredentials();
   const status = ctx.derivClient.getStatus();
+  const sharedBearer = creds.bearerToken;
+  // Avoid duplicating the ~1KB JWT inside every linked account entry so the token stays compact (<2KB)
+  const compactAccounts = creds.accounts.slice(0, 10).map((acc) => ({
+    ...acc,
+    token: sharedBearer && acc.token === sharedBearer ? '' : acc.token,
+  }));
   const sealed = sealJsonToken('sess1', {
     sid: ctx.sessionId,
     am: creds.authMode,
-    bt: creds.bearerToken,
+    bt: sharedBearer,
     al: status.activeLoginId,
     ac: status.activeCurrency,
     ab: status.activeBalance,
     fb: status.wsFallbackRequired,
-    accs: creds.accounts.slice(0, 10),
+    accs: compactAccounts,
   } satisfies SealedSessionPayload);
   sessions.set(sealed, ctx);
   return sealed;
@@ -167,6 +173,10 @@ function resolveSession(token?: string | null): SessionContext | null {
     sessions.set(token, existing);
     return existing;
   }
+  const hydratedAccounts = (Array.isArray(unpacked.accs) ? unpacked.accs : []).map((acc) => ({
+    ...acc,
+    token: acc.token || unpacked.bt || '',
+  }));
   const derivClient = new DerivOAuthAndWsClient();
   derivClient.restoreStatelessSession({
     authMode: unpacked.am,
@@ -174,7 +184,7 @@ function resolveSession(token?: string | null): SessionContext | null {
     activeLoginId: unpacked.al,
     activeCurrency: unpacked.ac,
     activeBalance: unpacked.ab,
-    accounts: Array.isArray(unpacked.accs) ? unpacked.accs : [],
+    accounts: hydratedAccounts,
     wsFallbackRequired: unpacked.fb,
   });
   const ctx: SessionContext = {
@@ -283,11 +293,32 @@ export function createExpressApp(): express.Express {
   }
 
   interface SealedPkceState {
+    s?: string;
     n: string;
     v: string;
     r: string;
     t: number;
   }
+
+  const PKCE_COOKIE_NAME = 'deriv_pkce_ctx';
+
+  const parseCookieValue = (req: Request | undefined, name: string): string | null => {
+    const raw = req?.headers?.cookie;
+    if (!raw) return null;
+    for (const part of raw.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim();
+      if (key === name) {
+        try {
+          return decodeURIComponent(part.slice(idx + 1).trim());
+        } catch {
+          return part.slice(idx + 1).trim();
+        }
+      }
+    }
+    return null;
+  };
 
   const pendingOAuthHandshakes = new Map<string, PendingOAuthHandshake>();
 
@@ -300,14 +331,42 @@ export function createExpressApp(): express.Express {
 
   const resolveHandshakeTarget = (
     stateNonce?: string | null,
-    options?: { strictState?: boolean },
+    options?: { strictState?: boolean; req?: Request },
   ): PendingOAuthHandshake | null => {
     pruneHandshakes();
     if (stateNonce) {
       if (pendingOAuthHandshakes.has(stateNonce)) {
         return pendingOAuthHandshakes.get(stateNonce)!;
       }
-      // Stateless AES-256-GCM PKCE state verification (works across Vercel cold starts / multiple instances)
+      // 1) Primary serverless stateless path: short 32-hex state matched against HttpOnly SameSite=Lax PKCE cookie
+      const cookieToken = parseCookieValue(options?.req, PKCE_COOKIE_NAME);
+      if (cookieToken) {
+        const fromCookie = unsealJsonToken<SealedPkceState>('pkce1', cookieToken);
+        if (
+          fromCookie &&
+          fromCookie.s &&
+          fromCookie.n &&
+          fromCookie.v &&
+          fromCookie.r &&
+          Date.now() - fromCookie.t <= 15 * 60_000
+        ) {
+          const expectedBuf = Buffer.from(fromCookie.s, 'utf8');
+          const actualBuf = Buffer.from(stateNonce, 'utf8');
+          if (expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+            const restored: PendingOAuthHandshake = {
+              nonce: fromCookie.n,
+              createdAt: fromCookie.t,
+              codeVerifier: fromCookie.v,
+              redirectUri: fromCookie.r,
+              completed: false,
+            };
+            pendingOAuthHandshakes.set(fromCookie.n, restored);
+            pendingOAuthHandshakes.set(stateNonce, restored);
+            return restored;
+          }
+        }
+      }
+      // 2) Backward-compatible stateless fallback if caller pasted a legacy pkce1.* state URL
       const unpacked = unsealJsonToken<SealedPkceState>('pkce1', stateNonce);
       if (unpacked && unpacked.n && unpacked.v && unpacked.r && Date.now() - unpacked.t <= 15 * 60_000) {
         if (pendingOAuthHandshakes.has(unpacked.n)) {
@@ -414,12 +473,29 @@ export function createExpressApp(): express.Express {
     const useLegacy = req.query.flow === 'legacy';
     const pkce = generatePkcePair();
     const createdAt = Date.now();
-    const oauthState = sealJsonToken('pkce1', {
+    // Standard 32-char lowercase hex CSRF state (matches Deriv's official OAuth 2.0 spec; avoids long/punctuated state rejections)
+    const oauthState = crypto.randomBytes(16).toString('hex');
+    const sealedCookie = sealJsonToken('pkce1', {
+      s: oauthState,
       n: requestedNonce,
       v: pkce.codeVerifier,
       r: redirectUri,
       t: createdAt,
     } satisfies SealedPkceState);
+
+    const isHttps =
+      Boolean(process.env.VERCEL) ||
+      req.secure ||
+      (req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https';
+    const cookieParts = [
+      `${PKCE_COOKIE_NAME}=${encodeURIComponent(sealedCookie)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=900',
+    ];
+    if (isHttps) cookieParts.push('Secure');
+    res.setHeader('Set-Cookie', cookieParts.join('; '));
 
     const handshake: PendingOAuthHandshake = {
       nonce: requestedNonce,
@@ -486,7 +562,7 @@ export function createExpressApp(): express.Express {
 
     if (oauthErrorCode) {
       const errText = oauthErrorDesc ? `${oauthErrorCode}: ${oauthErrorDesc}` : oauthErrorCode;
-      const targetHandshake = resolveHandshakeTarget(stateNonce);
+      const targetHandshake = resolveHandshakeTarget(stateNonce, { req });
       if (targetHandshake) {
         targetHandshake.completed = true;
         targetHandshake.error = errText;
@@ -497,7 +573,8 @@ export function createExpressApp(): express.Express {
   <head><meta charset="utf-8" /><title>Deriv OAuth Error</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#fca5a5;">
     <h2 style="margin:0 0 8px 0;font-size:18px;">Deriv Authorization Declined</h2>
-    <p style="margin:0;font-size:14px;">${safeJsonForHtml(errText)}</p>
+    <p style="margin:0 0 12px 0;font-size:14px;">${safeJsonForHtml(errText)}</p>
+    <p style="margin:0;font-size:14px;"><a href="/" style="color:#93c5fd;">Return to NOTOUCH Syndicate</a></p>
     <script>
       try {
         var bc = new BroadcastChannel('deriv_oauth_sync');
@@ -515,7 +592,7 @@ export function createExpressApp(): express.Express {
 
     // Modern OAuth 2.0 PKCE Code Exchange
     if (pkceCode) {
-      const targetHandshake = resolveHandshakeTarget(stateNonce, { strictState: Boolean(stateNonce) });
+      const targetHandshake = resolveHandshakeTarget(stateNonce, { strictState: Boolean(stateNonce), req });
       if (!targetHandshake || !targetHandshake.codeVerifier) {
         const msg = stateNonce
           ? 'PKCE OAuth state mismatch or expired session. Click Sign in with Deriv again.'
@@ -544,6 +621,16 @@ export function createExpressApp(): express.Express {
       const oauthClientId = appConfig.deriv.oauthClientId || appConfig.deriv.appId;
       const ctx = getOrCreateSession(null);
 
+      // Clear single-use PKCE cookie now that the callback has been consumed
+      const isHttpsCb =
+        Boolean(process.env.VERCEL) ||
+        req.secure ||
+        (req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https';
+      res.setHeader(
+        'Set-Cookie',
+        `${PKCE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttpsCb ? '; Secure' : ''}`,
+      );
+
       try {
         const tokenRes = await exchangeDerivPkceToken({
           code: pkceCode,
@@ -558,7 +645,8 @@ export function createExpressApp(): express.Express {
         targetHandshake.sessionId = clientSessionId;
         targetHandshake.status = status;
 
-        const returnHref = `/?deriv_session=${encodeURIComponent(clientSessionId)}`;
+        // Pass session via hash fragment so token never appears in GET query logs or triggers 414 URI limits
+        const returnHref = `/#deriv_session=${encodeURIComponent(clientSessionId)}`;
         const payload = safeJsonForHtml({
           type: 'DERIV_OAUTH_SUCCESS',
           sessionId: clientSessionId,
@@ -584,10 +672,7 @@ export function createExpressApp(): express.Express {
           try { window.opener.postMessage(payload, '*'); } catch (e) {}
           try { window.close(); } catch (e) {}
         } else {
-          try { window.close(); } catch (e) {}
-          window.setTimeout(function () {
-            window.location.replace(returnHref);
-          }, 600);
+          window.location.replace(returnHref);
         }
       })();
     </script>
@@ -606,6 +691,9 @@ export function createExpressApp(): express.Express {
           };
           targetHandshake.completed = true;
           targetHandshake.pkceFallback = pkceFallback;
+          const fallbackHref = `/#deriv_pkce_fallback=${encodeURIComponent(
+            Buffer.from(JSON.stringify(pkceFallback), 'utf8').toString('base64url'),
+          )}`;
           const payload = safeJsonForHtml({
             type: 'DERIV_OAUTH_PKCE_BROWSER_EXCHANGE',
             pkceFallback,
@@ -615,10 +703,12 @@ export function createExpressApp(): express.Express {
   <head><meta charset="utf-8" /><title>Completing Deriv PKCE Handshake</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;background:#0f172a;color:#f8fafc;">
     <h2 style="margin:0 0 8px 0;font-size:18px;">Handing Off PKCE Token Exchange to Browser...</h2>
-    <p style="margin:0;color:#cbd5e1;font-size:14px;">Authorization code captured. Switch back to NOTOUCH Syndicate if this window does not close automatically.</p>
+    <p style="margin:0 0 12px 0;color:#cbd5e1;font-size:14px;">Authorization code captured. Returning to NOTOUCH Syndicate to finish sign-in...</p>
+    <p style="margin:0;font-size:14px;"><a href="${fallbackHref}" style="color:#6ee7b7;font-weight:600;">Continue to NOTOUCH Syndicate</a></p>
     <script>
       (function () {
         var payload = ${payload};
+        var fallbackHref = ${safeJsonForHtml(fallbackHref)};
         try {
           var bc = new BroadcastChannel('deriv_oauth_sync');
           bc.postMessage(payload);
@@ -627,6 +717,8 @@ export function createExpressApp(): express.Express {
         if (window.opener) {
           try { window.opener.postMessage(payload, '*'); } catch (e) {}
           try { window.close(); } catch (e) {}
+        } else {
+          window.location.replace(fallbackHref);
         }
       })();
     </script>
@@ -839,6 +931,7 @@ export function createExpressApp(): express.Express {
       if (parsed.mode === 'pkce_callback' && parsed.pkceCode) {
         const targetHandshake = resolveHandshakeTarget(parsed.pkceState || null, {
           strictState: Boolean(parsed.pkceState),
+          req,
         });
         if (!targetHandshake?.codeVerifier) {
           throw new Error(

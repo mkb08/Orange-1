@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WebSocketServer } from 'ws';
+import { createExpressApp } from '../server.ts';
 import {
   buildDerivOAuthUrl,
   buildDerivPkceOAuthUrl,
@@ -568,6 +570,134 @@ test('DerivOAuthAndWsClient sends legacy symbol (not underlying_symbol) on Legac
   } finally {
     client.disconnect();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test('Serverless Deriv OAuth PKCE uses 32-char hex state + HttpOnly cookie and compact #deriv_session across cold instances', async () => {
+  const prevVercel = process.env.VERCEL;
+  process.env.VERCEL = '1';
+
+  const appA = createExpressApp();
+  const appB = createExpressApp();
+  const appC = createExpressApp();
+  const srvA = http.createServer(appA);
+  const srvB = http.createServer(appB);
+  const srvC = http.createServer(appC);
+
+  await Promise.all([
+    new Promise<void>((r) => srvA.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => srvB.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => srvC.listen(0, '127.0.0.1', r)),
+  ]);
+
+  const portA = (srvA.address() as { port: number }).port;
+  const portB = (srvB.address() as { port: number }).port;
+  const portC = (srvC.address() as { port: number }).port;
+
+  const origFetch = globalThis.fetch;
+  const fakeJwt = `eyJhbGciOiJSUzI1NiJ9.${'a'.repeat(900)}.sig`;
+  let capturedVerifier = '';
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/oauth2/token')) {
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      const params = new URLSearchParams(bodyStr);
+      capturedVerifier = params.get('code_verifier') || '';
+      return new Response(
+        JSON.stringify({ access_token: fakeJwt, token_type: 'bearer', expires_in: 3600, scope: 'trade' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/options/accounts') && !url.includes('/otp')) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { account_id: 'VRTC90001', account_type: 'demo', currency: 'USD', balance: 10000 },
+            { account_id: 'CR90002', account_type: 'real', currency: 'USD', balance: 250 },
+            { account_id: 'CR90003', account_type: 'real', currency: 'USDC', balance: 100 },
+            { account_id: 'CR90004', account_type: 'real', currency: 'EUR', balance: 50 },
+            { account_id: 'CR90005', account_type: 'real', currency: 'GBP', balance: 25 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/otp')) {
+      return new Response(JSON.stringify({ data: { url: 'ws://127.0.0.1:1/websockets/v3' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // 1. Instance A generates OAuth URL with 32-char lowercase hex state + deriv_pkce_ctx cookie
+    const authRes = await origFetch(`http://127.0.0.1:${portA}/api/deriv/auth/url?origin=https://orange-notouch-syndicate.vercel.app`);
+    assert.equal(authRes.status, 200);
+    const setCookie = authRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /deriv_pkce_ctx=[^;]+/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Lax/i);
+    assert.match(setCookie, /Path=\//i);
+    const cookiePair = setCookie.split(';')[0];
+
+    const authBody = (await authRes.json()) as { url: string };
+    const authUrl = new URL(authBody.url);
+    const state = authUrl.searchParams.get('state') || '';
+    const challenge = authUrl.searchParams.get('code_challenge') || '';
+    assert.match(state, /^[0-9a-f]{32}$/, 'OAuth state must be a standard 32-char lowercase hex string');
+    assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+
+    // 2. Instance B rejects mismatched state even when valid deriv_pkce_ctx cookie is presented
+    const badRes = await origFetch(
+      `http://127.0.0.1:${portB}/auth/callback?code=code_123&state=${'0'.repeat(32)}`,
+      { headers: { Cookie: cookiePair } },
+    );
+    assert.equal(badRes.status, 400);
+
+    // 3. Instance B accepts matching state + cookie across cold instance boundary
+    const cbRes = await origFetch(
+      `http://127.0.0.1:${portB}/auth/callback?code=code_123&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: cookiePair } },
+    );
+    assert.equal(cbRes.status, 200);
+    const clearCookie = cbRes.headers.get('set-cookie') || '';
+    assert.match(clearCookie, /deriv_pkce_ctx=.*Max-Age=0/i);
+
+    // Verify PKCE code_verifier decrypted from cookie matches original SHA-256 code_challenge
+    const expectedChallenge = crypto.createHash('sha256').update(capturedVerifier).digest('base64url');
+    assert.equal(expectedChallenge, challenge);
+
+    const html = await cbRes.text();
+    assert.ok(html.includes('/#deriv_session='), 'Callback must return session via hash fragment');
+    assert.equal(html.includes('/?deriv_session='), false, 'Callback must not leak session token into query string');
+
+    const match = html.match(/\/#deriv_session=([^"'&<>\s]+)/);
+    assert.ok(match && match[1]);
+    const sessionToken = decodeURIComponent(match[1]);
+    assert.ok(sessionToken.startsWith('sess1.'));
+    // With 5 accounts sharing a ~925-byte JWT, deduplicated sess1 token must stay compact (<3.5KB instead of >6.5KB)
+    assert.ok(sessionToken.length < 3500, `Expected compact sess1 token (<3500 chars), got ${sessionToken.length}`);
+
+    // 4. Instance C restores full session + all 5 accounts purely from the compact sess1 token
+    const statusRes = await origFetch(`http://127.0.0.1:${portC}/api/deriv/status`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = (await statusRes.json()) as { status: { accounts: Array<{ loginId: string }> } };
+    assert.equal(statusBody.status.accounts.length, 5);
+    assert.equal(statusBody.status.accounts[0].loginId, 'VRTC90001');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    await Promise.all([
+      new Promise<void>((r) => srvA.close(() => r())),
+      new Promise<void>((r) => srvB.close(() => r())),
+      new Promise<void>((r) => srvC.close(() => r())),
+    ]);
   }
 });
 

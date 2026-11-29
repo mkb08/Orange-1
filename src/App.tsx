@@ -130,6 +130,14 @@ export default function App() {
       const res = await fetch('/api/deriv/status', {
         headers: { Authorization: `Bearer ${sid}` },
       });
+      if (res.status === 401 || res.status === 404) {
+        try {
+          sessionStorage.removeItem('notouch_deriv_session');
+        } catch {}
+        setSessionId(null);
+        setDerivStatus(null);
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       if (data.status) setDerivStatus(data.status);
@@ -154,6 +162,9 @@ export default function App() {
       clearOAuthWatchers();
       setConnectingOAuth(false);
       setOauthError(null);
+      try {
+        sessionStorage.setItem('notouch_deriv_session', nextSessionId);
+      } catch {}
       setSessionId(nextSessionId);
       if (nextStatus) setDerivStatus(nextStatus);
       void fetchSessionSnapshot(nextSessionId);
@@ -161,37 +172,8 @@ export default function App() {
     [clearOAuthWatchers, fetchSessionSnapshot],
   );
 
-  // Load initial health & brain router metadata + handle ?deriv_session= if redirected directly
-  useEffect(() => {
-    fetch('/api/deriv/auth/url?origin=' + encodeURIComponent(window.location.origin))
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.appId) setAppId(data.appId);
-        if (data?.redirectUri) setRedirectUri(data.redirectUri);
-      })
-      .catch(() => {});
-
-    void fetchBrainStatus();
-
-    const params = new URLSearchParams(window.location.search);
-    const returnedSession = params.get('deriv_session');
-    if (returnedSession) {
-      setSessionId(returnedSession);
-      void fetchSessionSnapshot(returnedSession);
-      window.history.replaceState({}, document.title, window.location.pathname);
-    }
-
-    return () => {
-      clearOAuthWatchers();
-      if (bridgeRef.current) {
-        bridgeRef.current.close();
-        bridgeRef.current = null;
-      }
-    };
-  }, [clearOAuthWatchers, fetchBrainStatus, fetchSessionSnapshot]);
-
   const completeBrowserPkceExchange = useCallback(
-    async (pkceParams: PkceBrowserExchangeParams) => {
+    async (pkceParams: PkceBrowserExchangeParams, existingSessionId?: string | null) => {
       try {
         const { accessToken } = await browserExchangeDerivPkceToken(pkceParams);
         const accounts = await browserFetchOptionsAccounts(accessToken);
@@ -202,7 +184,7 @@ export default function App() {
             accessToken,
             accounts,
             authMode: 'oauth_bearer',
-            sessionId,
+            sessionId: existingSessionId ?? null,
           }),
         });
         const data = await res.json();
@@ -218,8 +200,62 @@ export default function App() {
         );
       }
     },
-    [clearOAuthWatchers, completeOAuthHandshake, sessionId],
+    [clearOAuthWatchers, completeOAuthHandshake],
   );
+
+  // Load initial health & brain router metadata + handle #deriv_session= / ?deriv_session= after OAuth redirect
+  useEffect(() => {
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.appId) setAppId(data.appId);
+        if (data?.redirectUri) setRedirectUri(data.redirectUri);
+      })
+      .catch(() => {});
+
+    void fetchBrainStatus();
+
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+    const hashParams = new URLSearchParams(hashRaw);
+    const returnedSession = hashParams.get('deriv_session') || searchParams.get('deriv_session');
+    const returnedPkceFallback = hashParams.get('deriv_pkce_fallback');
+    const storedSession =
+      !returnedSession && typeof sessionStorage !== 'undefined'
+        ? sessionStorage.getItem('notouch_deriv_session')
+        : null;
+
+    if (returnedSession) {
+      try {
+        sessionStorage.setItem('notouch_deriv_session', returnedSession);
+      } catch {}
+      setSessionId(returnedSession);
+      void fetchSessionSnapshot(returnedSession);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (returnedPkceFallback) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      try {
+        const b64 = returnedPkceFallback.replace(/-/g, '+').replace(/_/g, '/');
+        const parsed = JSON.parse(atob(b64)) as PkceBrowserExchangeParams;
+        if (parsed?.code && parsed?.codeVerifier) {
+          void completeBrowserPkceExchange(parsed);
+        }
+      } catch {
+        setOauthError('Failed to decode Deriv PKCE browser fallback payload.');
+      }
+    } else if (storedSession) {
+      setSessionId(storedSession);
+      void fetchSessionSnapshot(storedSession);
+    }
+
+    return () => {
+      clearOAuthWatchers();
+      if (bridgeRef.current) {
+        bridgeRef.current.close();
+        bridgeRef.current = null;
+      }
+    };
+  }, [clearOAuthWatchers, completeBrowserPkceExchange, fetchBrainStatus, fetchSessionSnapshot]);
 
   // Listen for OAuth popup postMessage AND BroadcastChannel completion
   useEffect(() => {
@@ -376,22 +412,27 @@ export default function App() {
     try {
       const res = await fetch(
         `/api/deriv/auth/url?origin=${encodeURIComponent(window.location.origin)}&nonce=${encodeURIComponent(nonce)}`,
+        { credentials: 'same-origin' },
       );
       if (!res.ok) throw new Error('Unable to construct Deriv OAuth authorization URL.');
       const { url } = await res.json();
+
+      // Official Deriv OAuth 2.0 flow: use clean full-page redirect on standalone top-level tabs
+      // (avoids Android/iOS popup breakage, COOP opener severance, and serverless cross-tab poll misses).
+      // Fall back to popup only when embedded inside an iframe where Deriv blocks framing.
+      let isTopLevel = false;
+      try {
+        isTopLevel = window.self === window.top;
+      } catch {
+        isTopLevel = false;
+      }
+      if (isTopLevel) {
+        window.location.assign(url);
+        return;
+      }
+
       const popup = window.open(url, 'deriv_oauth_popup', 'width=600,height=720');
       if (!popup) {
-        // On top-level tabs where popups are blocked (e.g. mobile browsers), fall back to full-page OAuth redirect.
-        let isTopLevel = false;
-        try {
-          isTopLevel = window.self === window.top;
-        } catch {
-          isTopLevel = false;
-        }
-        if (isTopLevel) {
-          window.location.assign(url);
-          return;
-        }
         setConnectingOAuth(false);
         setOauthError('Popup blocked by browser. Allow popups or use the PAT / Callback Fallback below.');
         return;
@@ -470,9 +511,12 @@ export default function App() {
       throw new Error(data.error || 'Deriv rejected the fallback credentials.');
     }
     if (data.pkceBrowserExchangeRequired && data.pkceFallback) {
-      await completeBrowserPkceExchange(data.pkceFallback);
+      await completeBrowserPkceExchange(data.pkceFallback, sessionId);
       return;
     }
+    try {
+      sessionStorage.setItem('notouch_deriv_session', data.sessionId);
+    } catch {}
     setSessionId(data.sessionId);
     setDerivStatus(data.status);
     if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
@@ -499,6 +543,9 @@ export default function App() {
     if (bridgeRef.current) {
       const snap = await bridgeRef.current.switchAccount(loginId);
       if (data.sessionId && typeof data.sessionId === 'string') {
+        try {
+          sessionStorage.setItem('notouch_deriv_session', data.sessionId);
+        } catch {}
         setSessionId(data.sessionId);
       }
       setDerivStatus(snap.status);
@@ -509,6 +556,9 @@ export default function App() {
     }
 
     if (data.sessionId && typeof data.sessionId === 'string') {
+      try {
+        sessionStorage.setItem('notouch_deriv_session', data.sessionId);
+      } catch {}
       setSessionId(data.sessionId);
     }
     setDerivStatus(data.status);
@@ -600,6 +650,9 @@ export default function App() {
         headers: { Authorization: `Bearer ${sessionId}` },
       }).catch(() => {});
     }
+    try {
+      sessionStorage.removeItem('notouch_deriv_session');
+    } catch {}
     setSessionId(null);
     setDerivStatus(null);
     setOpenContracts([]);
