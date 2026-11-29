@@ -1,0 +1,719 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { TopNav, type WorkspaceTab } from './components/TopNav';
+import { OAuthWorkspace } from './components/OAuthWorkspace';
+import { NotouchScannerPanel } from './components/NotouchScannerPanel';
+import { LearningBlueprintPanel } from './components/LearningBlueprintPanel';
+import { Phase2MatrixPanel } from './components/Phase2MatrixPanel';
+import { Phase3AgentsPanel } from './components/Phase3AgentsPanel';
+import { Phase4WarRoomPanel } from './components/Phase4WarRoomPanel';
+import type {
+  BrainStatusSnapshot,
+  DerivOpenContract,
+  DerivStatusSnapshot,
+  DerivTransaction,
+} from './types/deriv';
+
+import {
+  browserExchangeDerivPkceToken,
+  browserFetchOptionsAccounts,
+  DerivBrowserWsBridge,
+  type BrowserBridgeState,
+  type PkceBrowserExchangeParams,
+} from './utils/derivBrowserWs';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('workspace');
+  const [matrixSubView, setMatrixSubView] = useState<'matrix' | 'blueprint'>('matrix');
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [derivStatus, setDerivStatus] = useState<DerivStatusSnapshot | null>(null);
+  const [openContracts, setOpenContracts] = useState<DerivOpenContract[]>([]);
+  const [recentTransactions, setRecentTransactions] = useState<DerivTransaction[]>([]);
+
+  const [appId, setAppId] = useState('1089');
+  const [redirectUri, setRedirectUri] = useState(`${window.location.origin}/auth/callback`);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [connectingOAuth, setConnectingOAuth] = useState(false);
+
+  const [brainStatus, setBrainStatus] = useState<BrainStatusSnapshot | null>(null);
+  const [brainVerifyOutput, setBrainVerifyOutput] = useState<string | null>(null);
+  const [brainVerifying, setBrainVerifying] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const bridgeRef = useRef<DerivBrowserWsBridge | null>(null);
+  const oauthCleanupRef = useRef<(() => void) | null>(null);
+  const lastSyncAtRef = useRef<number>(0);
+
+  const syncBridgeToServer = useCallback(async (sid: string, snap: BrowserBridgeState) => {
+    const now = Date.now();
+    if (now - lastSyncAtRef.current < 400) return;
+    lastSyncAtRef.current = now;
+    try {
+      await fetch('/api/deriv/bridge/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sid}`,
+        },
+        body: JSON.stringify({
+          activeLoginId: snap.status.activeLoginId,
+          activeCurrency: snap.status.activeCurrency,
+          activeBalance: snap.status.activeBalance,
+          latencyMs: snap.status.latencyMs,
+          authorized: snap.status.authorized,
+          lastError: snap.status.lastError,
+          accounts: snap.status.accounts,
+          openContracts: snap.openContracts,
+          recentTransactions: snap.recentTransactions,
+        }),
+      });
+    } catch {
+      // Ignore transient sync error
+    }
+  }, []);
+
+  const startBrowserBridge = useCallback(
+    async (sid: string, fallbackAppId?: string) => {
+      try {
+        const res = await fetch('/api/deriv/bridge/credentials', {
+          headers: { Authorization: `Bearer ${sid}` },
+        });
+        if (!res.ok) return;
+        const creds = await res.json();
+
+        if (bridgeRef.current) {
+          bridgeRef.current.close();
+          bridgeRef.current = null;
+        }
+
+        const bridgeAppId = String(creds.appId || fallbackAppId || appId || '1089');
+        const bridge = new DerivBrowserWsBridge(bridgeAppId, (snap) => {
+          setDerivStatus(snap.status);
+          setOpenContracts(snap.openContracts);
+          setRecentTransactions(snap.recentTransactions);
+          void syncBridgeToServer(sid, snap);
+        });
+        bridgeRef.current = bridge;
+
+        const initialized = await bridge.initializeSession({
+          sessionId: sid,
+          authMode: creds.authMode,
+          bearerToken: creds.bearerToken ?? null,
+          accounts: Array.isArray(creds.accounts) ? creds.accounts : [],
+          pendingRawTokens: Array.isArray(creds.pendingRawTokens) ? creds.pendingRawTokens : [],
+          activeLoginId: creds.activeLoginId ?? null,
+        });
+        setDerivStatus(initialized.status);
+        setOpenContracts(initialized.openContracts);
+        setRecentTransactions(initialized.recentTransactions);
+        await syncBridgeToServer(sid, initialized);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Browser WebSocket bridge failed to authorize with Deriv.';
+        setOauthError(msg);
+      }
+    },
+    [appId, syncBridgeToServer],
+  );
+
+  const fetchBrainStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/brain/status');
+      if (res.ok) {
+        setBrainStatus(await res.json());
+      }
+    } catch {
+      // Ignore transient load error
+    }
+  }, []);
+
+  const fetchSessionSnapshot = useCallback(
+    async (sid: string) => {
+      const res = await fetch('/api/deriv/status', {
+        headers: { Authorization: `Bearer ${sid}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.status) setDerivStatus(data.status);
+      if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+      if (Array.isArray(data.recentTransactions)) setRecentTransactions(data.recentTransactions);
+      if (data.status?.wsFallbackRequired || data.status?.connectionMode === 'browser_bridge') {
+        void startBrowserBridge(sid);
+      }
+    },
+    [startBrowserBridge],
+  );
+
+  const clearOAuthWatchers = useCallback(() => {
+    if (oauthCleanupRef.current) {
+      oauthCleanupRef.current();
+      oauthCleanupRef.current = null;
+    }
+  }, []);
+
+  const completeOAuthHandshake = useCallback(
+    (nextSessionId: string, nextStatus?: DerivStatusSnapshot | null) => {
+      clearOAuthWatchers();
+      setConnectingOAuth(false);
+      setOauthError(null);
+      setSessionId(nextSessionId);
+      if (nextStatus) setDerivStatus(nextStatus);
+      void fetchSessionSnapshot(nextSessionId);
+    },
+    [clearOAuthWatchers, fetchSessionSnapshot],
+  );
+
+  // Load initial health & brain router metadata + handle ?deriv_session= if redirected directly
+  useEffect(() => {
+    fetch('/api/deriv/auth/url?origin=' + encodeURIComponent(window.location.origin))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.appId) setAppId(data.appId);
+        if (data?.redirectUri) setRedirectUri(data.redirectUri);
+      })
+      .catch(() => {});
+
+    void fetchBrainStatus();
+
+    const params = new URLSearchParams(window.location.search);
+    const returnedSession = params.get('deriv_session');
+    if (returnedSession) {
+      setSessionId(returnedSession);
+      void fetchSessionSnapshot(returnedSession);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    return () => {
+      clearOAuthWatchers();
+      if (bridgeRef.current) {
+        bridgeRef.current.close();
+        bridgeRef.current = null;
+      }
+    };
+  }, [clearOAuthWatchers, fetchBrainStatus, fetchSessionSnapshot]);
+
+  const completeBrowserPkceExchange = useCallback(
+    async (pkceParams: PkceBrowserExchangeParams) => {
+      try {
+        const { accessToken } = await browserExchangeDerivPkceToken(pkceParams);
+        const accounts = await browserFetchOptionsAccounts(accessToken);
+        const res = await fetch('/api/deriv/auth/browser-token-complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accessToken,
+            accounts,
+            authMode: 'oauth_bearer',
+            sessionId,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to complete browser PKCE handshake.');
+        }
+        completeOAuthHandshake(data.sessionId, data.status);
+      } catch (err) {
+        clearOAuthWatchers();
+        setConnectingOAuth(false);
+        setOauthError(
+          err instanceof Error ? err.message : 'Browser-side PKCE token exchange failed.',
+        );
+      }
+    },
+    [clearOAuthWatchers, completeOAuthHandshake, sessionId],
+  );
+
+  // Listen for OAuth popup postMessage AND BroadcastChannel completion
+  useEffect(() => {
+    const handleOAuthPayload = (data: {
+      type?: string;
+      sessionId?: string;
+      status?: DerivStatusSnapshot;
+      error?: string;
+      pkceFallback?: PkceBrowserExchangeParams;
+    }) => {
+      if (data?.type === 'DERIV_OAUTH_SUCCESS' && data?.sessionId) {
+        completeOAuthHandshake(data.sessionId, data.status);
+      } else if (data?.type === 'DERIV_OAUTH_PKCE_BROWSER_EXCHANGE' && data?.pkceFallback) {
+        void completeBrowserPkceExchange(data.pkceFallback);
+      } else if (data?.type === 'DERIV_OAUTH_ERROR') {
+        clearOAuthWatchers();
+        setConnectingOAuth(false);
+        setOauthError(data.error || 'Deriv OAuth authentication failed.');
+      }
+    };
+
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin || '';
+      if (
+        origin &&
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost') &&
+        origin !== window.location.origin
+      ) {
+        return;
+      }
+      handleOAuthPayload(event.data || {});
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel('deriv_oauth_sync');
+      bc.onmessage = (event) => {
+        handleOAuthPayload(event.data || {});
+      };
+    }
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      bc?.close();
+    };
+  }, [clearOAuthWatchers, completeBrowserPkceExchange, completeOAuthHandshake]);
+
+  // Live WebSocket subscription for authenticated Deriv events
+  useEffect(() => {
+    if (!sessionId) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws?sessionId=${encodeURIComponent(sessionId)}`);
+    wsRef.current = ws;
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.event === 'snapshot') {
+          if (msg.data?.status && !bridgeRef.current) setDerivStatus(msg.data.status);
+          if (Array.isArray(msg.data?.openContracts) && !bridgeRef.current) setOpenContracts(msg.data.openContracts);
+          if (Array.isArray(msg.data?.recentTransactions) && !bridgeRef.current)
+            setRecentTransactions(msg.data.recentTransactions);
+        } else if (msg.event === 'deriv:account_switched' && msg.data && !bridgeRef.current) {
+          setDerivStatus(msg.data);
+        } else if (msg.event === 'deriv:balance' && msg.data) {
+          setDerivStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeBalance:
+                    typeof msg.data.balance === 'number' ? msg.data.balance : prev.activeBalance,
+                  activeCurrency: msg.data.currency || prev.activeCurrency,
+                }
+              : prev,
+          );
+        } else if (msg.event === 'deriv:latency' && msg.data) {
+          setDerivStatus((prev) =>
+            prev ? { ...prev, latencyMs: msg.data.latencyMs } : prev,
+          );
+        } else if (msg.event === 'deriv:transaction' && msg.data) {
+          setRecentTransactions((prev) => [
+            msg.data,
+            ...prev.filter((t) => t.transactionId !== msg.data.transactionId),
+          ].slice(0, 100));
+        } else if (msg.event === 'deriv:open_contract' && msg.data) {
+          setOpenContracts((prev) => {
+            const idx = prev.findIndex((c) => c.contractId === msg.data.contractId);
+            if (idx === -1) return [msg.data, ...prev];
+            const copy = [...prev];
+            copy[idx] = msg.data;
+            return copy;
+          });
+        }
+      } catch {
+        // Ignore malformed WS frames
+      }
+    };
+
+    return () => {
+      ws.close();
+      if (wsRef.current === ws) wsRef.current = null;
+    };
+  }, [sessionId]);
+
+  const handleCancelOAuth = useCallback(() => {
+    clearOAuthWatchers();
+    setConnectingOAuth(false);
+    setOauthError(
+      'Deriv OAuth sign-in cancelled. If Deriv redirected elsewhere, paste the full callback URL (?code=...&state=...) or a Deriv API Token below.',
+    );
+  }, [clearOAuthWatchers]);
+
+  const handleStartOAuth = async () => {
+    clearOAuthWatchers();
+    setOauthError(null);
+    setConnectingOAuth(true);
+
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+    try {
+      const res = await fetch(
+        `/api/deriv/auth/url?origin=${encodeURIComponent(window.location.origin)}&nonce=${encodeURIComponent(nonce)}`,
+      );
+      if (!res.ok) throw new Error('Unable to construct Deriv OAuth authorization URL.');
+      const { url } = await res.json();
+      const popup = window.open(url, 'deriv_oauth_popup', 'width=600,height=720');
+      if (!popup) {
+        setConnectingOAuth(false);
+        setOauthError('Popup blocked by browser. Allow popups or use the Paste OAuth Redirect URL Fallback below.');
+        return;
+      }
+
+      let finished = false;
+      const pollStatus = async (): Promise<boolean> => {
+        try {
+          const pollRes = await fetch(`/api/deriv/auth/poll?nonce=${encodeURIComponent(nonce)}`);
+          if (!pollRes.ok) return false;
+          const pollData = await pollRes.json();
+          if (pollData.completed) {
+            finished = true;
+            if (pollData.sessionId) {
+              completeOAuthHandshake(pollData.sessionId, pollData.status);
+            } else if (pollData.pkceFallback) {
+              clearOAuthWatchers();
+              await completeBrowserPkceExchange(pollData.pkceFallback);
+            } else {
+              clearOAuthWatchers();
+              setConnectingOAuth(false);
+              setOauthError(pollData.error || 'Deriv OAuth authorization failed.');
+            }
+            return true;
+          }
+        } catch {
+          // Ignore transient poll error
+        }
+        return false;
+      };
+
+      const pollTimer = window.setInterval(() => {
+        if (!finished) {
+          void pollStatus();
+        }
+      }, 1200);
+
+      const closeWatcher = window.setInterval(() => {
+        if (finished) return;
+        let isClosed = false;
+        try {
+          isClosed = popup.closed;
+        } catch {
+          isClosed = false;
+        }
+        if (isClosed) {
+          window.clearInterval(closeWatcher);
+          window.setTimeout(async () => {
+            if (finished) return;
+            const resolved = await pollStatus();
+            if (!resolved && !finished) {
+              clearOAuthWatchers();
+              setConnectingOAuth(false);
+              setOauthError(
+                `Deriv sign-in window closed before returning to ${redirectUri}. Ensure this exact Callback URI is added in developers.deriv.com, or paste a Deriv API Token below.`,
+              );
+            }
+          }, 600);
+        }
+      }, 450);
+
+      const timeoutTimer = window.setTimeout(() => {
+        if (finished) return;
+        clearOAuthWatchers();
+        setConnectingOAuth(false);
+        setOauthError(
+          `Deriv OAuth timed out waiting for ${redirectUri}. Ensure this Callback URI is registered in developers.deriv.com or paste the callback URL / API token below.`,
+        );
+      }, 120_000);
+
+      oauthCleanupRef.current = () => {
+        finished = true;
+        window.clearInterval(pollTimer);
+        window.clearInterval(closeWatcher);
+        window.clearTimeout(timeoutTimer);
+      };
+    } catch (err) {
+      clearOAuthWatchers();
+      setConnectingOAuth(false);
+      setOauthError(err instanceof Error ? err.message : 'OAuth initialization failed.');
+    }
+  };
+
+  const handleSubmitFallback = async (rawInput: string) => {
+    clearOAuthWatchers();
+    setConnectingOAuth(false);
+    setOauthError(null);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
+
+    const res = await fetch('/api/deriv/auth/fallback', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ input: rawInput, sessionId }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Deriv rejected the fallback credentials.');
+    }
+    if (data.pkceBrowserExchangeRequired && data.pkceFallback) {
+      await completeBrowserPkceExchange(data.pkceFallback);
+      return;
+    }
+    setSessionId(data.sessionId);
+    setDerivStatus(data.status);
+    if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+    if (Array.isArray(data.recentTransactions)) setRecentTransactions(data.recentTransactions);
+
+    if (data.wsFallbackRequired || data.status?.wsFallbackRequired) {
+      void startBrowserBridge(data.sessionId, data.appId);
+    }
+  };
+
+  const handleSwitchAccount = async (loginId: string) => {
+    if (!sessionId) throw new Error('No active session.');
+    const res = await fetch('/api/deriv/accounts/switch', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionId}`,
+      },
+      body: JSON.stringify({ loginId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to switch account.');
+
+    if (bridgeRef.current) {
+      const snap = await bridgeRef.current.switchAccount(loginId);
+      setDerivStatus(snap.status);
+      setOpenContracts(snap.openContracts);
+      setRecentTransactions(snap.recentTransactions);
+      await syncBridgeToServer(sessionId, snap);
+      return;
+    }
+
+    setDerivStatus(data.status);
+    if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+    if (Array.isArray(data.recentTransactions)) setRecentTransactions(data.recentTransactions);
+  };
+
+  const handleSyncPositions = async () => {
+    if (!sessionId) return;
+    if (bridgeRef.current) {
+      const contracts = await bridgeRef.current.syncOpenContracts();
+      setOpenContracts(contracts);
+      await syncBridgeToServer(sessionId, bridgeRef.current.getSnapshot());
+      return;
+    }
+    const res = await fetch('/api/deriv/positions/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionId}` },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.status) setDerivStatus(data.status);
+      if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+      if (Array.isArray(data.recentTransactions)) setRecentTransactions(data.recentTransactions);
+    }
+  };
+
+  const handleBuyProposal = async (proposalId: string, maxPrice: number) => {
+    if (!sessionId) throw new Error('Sign in with Deriv before buying contracts.');
+    if (bridgeRef.current) {
+      const snap = await bridgeRef.current.buyNotouch(proposalId, maxPrice);
+      setDerivStatus(snap.status);
+      setOpenContracts(snap.openContracts);
+      setRecentTransactions(snap.recentTransactions);
+      await syncBridgeToServer(sessionId, snap);
+      return;
+    }
+    const res = await fetch('/api/deriv/notouch/buy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionId}`,
+      },
+      body: JSON.stringify({ proposalId, maxPrice }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Deriv buy execution failed.');
+    if (data.status) setDerivStatus(data.status);
+    if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+  };
+
+  const handleSellEarly = async (contractId: number) => {
+    if (!sessionId) return;
+    if (bridgeRef.current) {
+      const snap = await bridgeRef.current.sellEarly(contractId, 0);
+      setDerivStatus(snap.status);
+      setOpenContracts(snap.openContracts);
+      setRecentTransactions(snap.recentTransactions);
+      await syncBridgeToServer(sessionId, snap);
+      return;
+    }
+    const res = await fetch('/api/deriv/notouch/sell', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionId}`,
+      },
+      body: JSON.stringify({ contractId, minPrice: 0 }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setOauthError(data.error || 'Early sell failed.');
+      return;
+    }
+    if (data.status) setDerivStatus(data.status);
+    if (Array.isArray(data.openContracts)) setOpenContracts(data.openContracts);
+  };
+
+  const handleLogout = async () => {
+    clearOAuthWatchers();
+    setConnectingOAuth(false);
+    if (bridgeRef.current) {
+      bridgeRef.current.close();
+      bridgeRef.current = null;
+    }
+    if (sessionId) {
+      await fetch('/api/deriv/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${sessionId}` },
+      }).catch(() => {});
+    }
+    setSessionId(null);
+    setDerivStatus(null);
+    setOpenContracts([]);
+    setRecentTransactions([]);
+  };
+
+  const handleVerifyBrain = async () => {
+    setBrainVerifying(true);
+    setBrainVerifyOutput(null);
+    try {
+      const res = await fetch('/api/brain/verify', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setBrainVerifyOutput(`Error: ${data.error}`);
+      } else {
+        setBrainVerifyOutput(
+          `${data.provider} (${data.model}, slot #${data.keySlot}, ${data.latencyMs}ms): ${JSON.stringify(data.data)}`,
+        );
+      }
+      void fetchBrainStatus();
+    } catch (err) {
+      setBrainVerifyOutput(err instanceof Error ? err.message : 'Verification request failed.');
+    } finally {
+      setBrainVerifying(false);
+    }
+  };
+
+  return (
+    <div id="top" className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      <TopNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        authorized={Boolean(derivStatus?.authorized)}
+        activeLoginId={derivStatus?.activeLoginId ?? null}
+        onPrimaryAction={() => {
+          if (derivStatus?.authorized) {
+            setActiveTab('workspace');
+          } else if (connectingOAuth) {
+            handleCancelOAuth();
+          } else {
+            void handleStartOAuth();
+          }
+        }}
+        connectingOAuth={connectingOAuth}
+      />
+
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-6 py-8">
+        {activeTab === 'workspace' && (
+          <OAuthWorkspace
+            sessionId={sessionId}
+            status={derivStatus}
+            openContracts={openContracts}
+            recentTransactions={recentTransactions}
+            brainStatus={brainStatus}
+            redirectUri={redirectUri}
+            appId={appId}
+            oauthError={oauthError}
+            connectingOAuth={connectingOAuth}
+            onStartOAuth={handleStartOAuth}
+            onCancelOAuth={handleCancelOAuth}
+            onSubmitFallback={handleSubmitFallback}
+            onSwitchAccount={handleSwitchAccount}
+            onSyncPositions={handleSyncPositions}
+            onSellEarly={handleSellEarly}
+            onLogout={handleLogout}
+            onVerifyBrain={handleVerifyBrain}
+            brainVerifyOutput={brainVerifyOutput}
+            brainVerifying={brainVerifying}
+          />
+        )}
+
+        {activeTab === 'scanner' && (
+          <NotouchScannerPanel
+            sessionId={sessionId}
+            authorized={Boolean(derivStatus?.authorized)}
+            appId={appId}
+            browserBridge={bridgeRef.current}
+            onBuyProposal={handleBuyProposal}
+          />
+        )}
+
+        {activeTab === 'matrix' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-6 py-3.5">
+              <div className="text-xs text-slate-600">
+                Inspect live 8D Config Matrix tensor & SQLite shadow replay or switch to the 7-Method Learning Council & 4-Phase Roadmap.
+              </div>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setMatrixSubView('matrix')}
+                  className={`rounded-md px-3 py-1.5 font-medium whitespace-nowrap ${
+                    matrixSubView === 'matrix' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  8D Matrix & Replay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatrixSubView('blueprint')}
+                  className={`rounded-md px-3 py-1.5 font-medium whitespace-nowrap ${
+                    matrixSubView === 'blueprint' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Council & Roadmap
+                </button>
+              </div>
+            </div>
+            {matrixSubView === 'matrix' ? (
+              <Phase2MatrixPanel />
+            ) : (
+              <LearningBlueprintPanel defaultMode="council" />
+            )}
+          </div>
+        )}
+
+        {activeTab === 'agents' && (
+          <Phase3AgentsPanel
+            sessionId={sessionId}
+            authorized={Boolean(derivStatus?.authorized)}
+          />
+        )}
+
+        {activeTab === 'warroom' && (
+          <Phase4WarRoomPanel
+            sessionId={sessionId}
+            authorized={Boolean(derivStatus?.authorized)}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

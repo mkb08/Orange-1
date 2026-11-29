@@ -1,0 +1,121 @@
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+export interface AppConfig {
+  port: number;
+  appUrl: string;
+  deriv: {
+    appId: string;
+    oauthAuthorizeUrl: string;
+    oauthTokenUrl: string;
+    oauthScopes: string;
+    restBaseUrl: string;
+    wsPublicUrl: string;
+    oauthBaseUrl: string;
+    wsBaseUrl: string;
+    redirectUri: string;
+    defaultLanguage: string;
+    brand: string;
+    pingIntervalMs: number;
+    requestTimeoutMs: number;
+    maxReconnectDelayMs: number;
+  };
+  windowDoctrine: {
+    windowSeconds: number;
+    reconPhaseEndSeconds: number;
+    sniperPhaseStartSeconds: number;
+    lastEntryCutoffSeconds: number;
+    maxConcurrentProposals: number;
+    minExpectedValueThreshold: number;
+    defaultStakeUsd: number;
+    fractionalKellyCap: number;
+  };
+  llm: {
+    geminiKeys: string[];
+    groqKeys: string[];
+    nvidiaNimKeys: string[];
+    primaryGeminiModel: string;
+    fastGeminiModel: string;
+    groqModel: string;
+    nvidiaNimModel: string;
+    maxConcurrentCalls: number;
+    keyCooldownMs: number;
+    requestTimeoutMs: number;
+  };
+}
+
+export function parseApiKeyList(...sources: Array<string | undefined>): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const source of sources) {
+    if (!source) continue;
+    const parts = source
+      .split(/[\s,;]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0 && !item.startsWith('MY_'));
+    for (const key of parts) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+  }
+  return keys;
+}
+
+export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const port = Number.parseInt(env.PORT || '3000', 10) || 3000;
+  const rawAppUrl = (env.APP_URL && !env.APP_URL.startsWith('MY_') ? env.APP_URL : `http://localhost:${port}`).replace(
+    /\/+$/,
+    '',
+  );
+  const derivAppId = (env.DERIV_APP_ID || '1089').trim();
+  const explicitRedirect = (env.DERIV_REDIRECT_URI || '').trim();
+  const redirectUri = explicitRedirect || `${rawAppUrl}/auth/callback`;
+
+  return {
+    port,
+    appUrl: rawAppUrl,
+    deriv: {
+      appId: derivAppId,
+      oauthAuthorizeUrl: (env.DERIV_OAUTH_AUTHORIZE_URL || 'https://auth.deriv.com/oauth2/auth').trim(),
+      oauthTokenUrl: (env.DERIV_OAUTH_TOKEN_URL || 'https://auth.deriv.com/oauth2/token').trim(),
+      oauthScopes: (env.DERIV_OAUTH_SCOPES || 'trade account_manage').trim(),
+      restBaseUrl: (env.DERIV_API_BASE_URL || 'https://api.derivws.com').trim(),
+      wsPublicUrl: (env.DERIV_WS_PUBLIC_URL || 'wss://api.derivws.com/trading/v1/options/ws/public').trim(),
+      oauthBaseUrl: 'https://oauth.deriv.com/oauth2/authorize',
+      wsBaseUrl: (env.DERIV_WS_URL || 'wss://ws.derivws.com/websockets/v3').trim(),
+      redirectUri,
+      defaultLanguage: 'EN',
+      brand: 'deriv',
+      pingIntervalMs: 25_000,
+      requestTimeoutMs: 12_000,
+      maxReconnectDelayMs: 30_000,
+    },
+    windowDoctrine: {
+      windowSeconds: 300,
+      reconPhaseEndSeconds: 120,
+      sniperPhaseStartSeconds: 120,
+      lastEntryCutoffSeconds: 295,
+      maxConcurrentProposals: 12,
+      minExpectedValueThreshold: 0.02,
+      defaultStakeUsd: 10,
+      fractionalKellyCap: 0.05,
+    },
+    llm: {
+      geminiKeys: parseApiKeyList(env.GEMINI_API_KEY, env.GEMINI_API_KEYS),
+      groqKeys: parseApiKeyList(env.GROQ_API_KEYS),
+      nvidiaNimKeys: parseApiKeyList(env.NVIDIA_NIM_API_KEYS),
+      primaryGeminiModel: 'gemini-4-hydrogen',
+      fastGeminiModel: 'gemini-3.1-flash-lite',
+      groqModel: 'llama-3.3-70b-versatile',
+      nvidiaNimModel: 'meta/llama-3.3-70b-instruct',
+      maxConcurrentCalls: 6,
+      keyCooldownMs: 60_000,
+      requestTimeoutMs: 25_000,
+    },
+  };
+}
+
+export const appConfig: AppConfig = buildConfig();

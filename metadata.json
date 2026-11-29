@@ -1,0 +1,8 @@
+{
+  "name": "NOTOUCH 20-Agent Trading & Research Syndicate",
+  "description": "Autonomous 20-agent quantitative trading and self-learning research syndicate dedicated exclusively to Deriv NOTOUCH contracts inside the Last-3-Minutes window.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
