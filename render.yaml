@@ -31,12 +31,12 @@ services:
       - key: DATABASE_URL
         sync: false
       # Public URL of the backend is injected by Render as RENDER_EXTERNAL_URL (no setup needed).
-      # Public URL of the UI (Vercel). Used for links and as the default Deriv OAuth redirect base.
-      # Must match the Vercel production domain so the Deriv OAuth redirect (APP_URL + /auth/callback)
-      # equals what the browser sends. If you move the UI to another Vercel account/domain, update this
-      # value here AND in the Render dashboard (Environment), then redeploys keep the same redirect.
+      # Public URL of the UI. Option A (default): Render serves the built UI itself, so this is the service's
+      # own URL. Option B (Vercel front): the Vercel domain instead. It is the fallback for the Deriv OAuth
+      # redirect (normally derived from the page origin) and what the UI shows as "Registered Callback URI".
+      # Already-deployed services keep their stored value: change it in the service's Environment tab.
       - key: APP_URL
-        value: https://orange-1-9i68.vercel.app
+        value: https://orange-notouch-syndicate.onrender.com
       # Deriv application ID (public identifier — it is embedded in every WebSocket/OAuth URL the browser
       # makes, so it is not a secret). The redirect URL registered for this app on Deriv must be
       # https://orange-1-9i68.vercel.app/auth/callback (= APP_URL + /auth/callback).

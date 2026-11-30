@@ -1,29 +1,41 @@
-# Hosting: Vercel (UI) + Render (backend) + Neon (ledger)
+# Hosting: Render (UI + backend) + Neon (ledger) — optional Vercel front
 
-One always-on place for the trading brain, one durable place for its memory, and your existing URL unchanged.
+One always-on place for the trading brain, one durable place for its memory.
+
+**Option A (default, nothing else to configure): open the Render URL directly.** The Docker image builds the
+React UI and the same process serves it, so UI, `/api/*`, `/auth/callback` and the WebSocket all live on
+`https://orange-notouch-syndicate.onrender.com`.
+
+**Option B (optional): a Vercel domain in front** — static UI from Vercel's edge, `/api/*` and `/auth/callback`
+proxied to Render (section 3). Only worth it if you want Vercel's faster static delivery or a Vercel domain.
 
 ```
-Browser ──HTTPS──▶ Vercel  orange-1-9i68.vercel.app
-                    │  • React UI (static)
-                    │  • /api/*  and  /auth/callback  proxied ──▶ Render  https://orange-notouch-syndicate.onrender.com
-                    │      (vercel.json rewrites)                     │  • node server.ts in Docker, always on
-                    └──WebSocket /ws ────────────────────────────────▶│  • War Room council loop, Deriv WebSocket
-                                                                   └──▶ Neon Postgres (DATABASE_URL)
-                                                                        trades · windows · lessons · CHIMERA state
+Option A (default)
+  Browser ──HTTPS──▶ Render  https://orange-notouch-syndicate.onrender.com
+                        │  • React UI (built into the image) + /api/* + /auth/callback + WebSocket /ws
+                        │  • node server.ts in Docker, always on: War Room council loop, Deriv WebSocket
+                        └──▶ Neon Postgres (DATABASE_URL)   trades · windows · lessons · CHIMERA state
+
+Option B (optional)
+  Browser ──HTTPS──▶ Vercel  orange-1-9i68.vercel.app        ──▶ Render (same service as above) ──▶ Neon
+                        │  • React UI (static)
+                        │  • /api/* and /auth/callback proxied to Render (vercel.json rewrites)
+                        └──WebSocket /ws goes to the Render host directly
 ```
 
 Why this shape: on Vercel the server froze between invocations, which killed the Deriv session and the
 War Room loop. Render runs the server as one long-lived process; the ledger moved out of the (ephemeral)
-container filesystem into Neon so it survives redeploys. Vercel keeps the UI and proxies the API, so the
-**Deriv OAuth redirect URL is `https://orange-1-9i68.vercel.app/auth/callback`** (the UI origin + `/auth/callback`).
-If you move the UI to another Vercel account/domain, the redirect changes: register the new one on Deriv
-and update `APP_URL` on Render (see section 3).
+container filesystem into Neon so it survives redeploys. The **Deriv OAuth redirect URL is always the UI
+origin + `/auth/callback`** (the server derives it from the page origin): Option A →
+`https://orange-notouch-syndicate.onrender.com/auth/callback`; Option B → the Vercel domain. Register that
+exact URL on the Deriv app and keep Render's `APP_URL` equal to the same origin (it is the fallback and what
+the UI shows as "Registered Callback URI").
 
 ## Cost
 
 | Piece | Plan | Cost | Caveat |
 | --- | --- | --- | --- |
-| Vercel | Hobby | $0 | — |
+| Vercel (optional, Option B) | Hobby | $0 | Git deployments are refused unless the commit author is a GitHub identity connected to the account — deploy via Deploy Hook (section 3). Proxying `/api/*` counts as *fast origin transfer* (the old account was blocked for it). |
 | Render web service | Free | $0 | Spins down after 15 min without traffic (~1 min cold start). The bundled GitHub Action pings `/api/health` every 10 min to keep it awake. |
 | Render web service | Starter | $7/month | Truly always-on, no ping needed. One-line change: `plan: starter` in `render.yaml`. |
 | Neon | Free | $0 | 100 CU-hours/month, 1 GB storage, compute sleeps after 5 idle min. The server batches ledger writes (default every 15 min, live Deriv rows immediately) so a 24/7 council uses roughly 60 CU-h/month. |
@@ -53,7 +65,8 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
    | `DERIV_APP_ID` | pre-filled from `render.yaml` (`356uuhZP7qBqHrUB6Q7Tw`); its registered Deriv redirect must be `https://orange-1-9i68.vercel.app/auth/callback` |
    | `GEMINI_API_KEYS` / `GROQ_API_KEYS` / `NVIDIA_NIM_API_KEYS` | optional — the council runs without LLMs; paste what you had on Vercel |
 
-   (`SESSION_SECRET` is generated; `APP_URL`, `DERIV_APP_ID`, cadence and retention values are pre-filled from `render.yaml`.)
+   (`SESSION_SECRET` is generated; `APP_URL` (= the Render URL for Option A, the Vercel domain for Option B), `DERIV_APP_ID`,
+   cadence and retention values are pre-filled from `render.yaml`.)
 
    > **Already deployed before a value changed?** Render keeps the env values it stored at first deploy; editing
 > `render.yaml` does not update them. Change the variable in the service's **Environment** tab (or **Manual sync**
@@ -67,7 +80,9 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
 > **Manual Deploy → Deploy latest commit**. Still failing → open the failed deploy → **Build** tab and read the last lines.
 > As a last resort delete the service and click **Manual sync** on the Blueprint page (env values are prompted again).
 
-### 3. Vercel — connect the UI (new account: `orange-1-9i68.vercel.app`)
+### 3. (Optional, Option B) Vercel — put a Vercel domain in front
+
+**Skip this whole section if you use the Render URL directly (Option A).**
 
 The old Vercel team (`orange-notouch-syndicate.vercel.app`) is soft-blocked until ~2026-12-30, so the UI
 lives on a new Vercel account. The project there must build the branch that contains this kit — `vercel.json`
@@ -101,7 +116,7 @@ HTTP monitor such as UptimeRobot at a 5–10 minute interval. Skip this step ent
 
 ### 5. Verify in the browser
 
-1. Open the UI, connect Deriv, start the War Room.
+1. Open the UI (Render URL for Option A, Vercel domain for Option B), connect Deriv, start the War Room.
 2. The panel header shows the live "Real-Time WebSocket Council Feed" (the socket now goes straight to Render — `/api/health` → `realtimeBaseUrl` tells the page where).
 3. Render → the service → **Logs**: `[dataCollector] ledger ready on postgres://…neon.tech…`.
 4. Neon → SQL Editor: `select source, outcome, pnl, closed_at from trades order by closed_at desc limit 20;`
