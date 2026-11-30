@@ -3,7 +3,7 @@
 One always-on place for the trading brain, one durable place for its memory, and your existing URL unchanged.
 
 ```
-Browser ──HTTPS──▶ Vercel  orange-notouch-syndicate.vercel.app
+Browser ──HTTPS──▶ Vercel  orange-1-9i68.vercel.app
                     │  • React UI (static)
                     │  • /api/*  and  /auth/callback  proxied ──▶ Render  https://orange-notouch-syndicate.onrender.com
                     │      (vercel.json rewrites)                     │  • node server.ts in Docker, always on
@@ -15,7 +15,9 @@ Browser ──HTTPS──▶ Vercel  orange-notouch-syndicate.vercel.app
 Why this shape: on Vercel the server froze between invocations, which killed the Deriv session and the
 War Room loop. Render runs the server as one long-lived process; the ledger moved out of the (ephemeral)
 container filesystem into Neon so it survives redeploys. Vercel keeps the UI and proxies the API, so the
-**Deriv OAuth redirect URL stays exactly `https://orange-notouch-syndicate.vercel.app/auth/callback`**.
+**Deriv OAuth redirect URL is `https://orange-1-9i68.vercel.app/auth/callback`** (the UI origin + `/auth/callback`).
+If you move the UI to another Vercel account/domain, the redirect changes: register the new one on Deriv
+and update `APP_URL` on Render (see section 3).
 
 ## Cost
 
@@ -61,11 +63,19 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
 > **Manual Deploy → Deploy latest commit**. Still failing → open the failed deploy → **Build** tab and read the last lines.
 > As a last resort delete the service and click **Manual sync** on the Blueprint page (env values are prompted again).
 
-### 3. Vercel — switch the project to "UI + proxy"
+### 3. Vercel — connect the UI (new account: `orange-1-9i68.vercel.app`)
 
-1. Make the branch that contains this kit the **Production Branch** (Project → Settings → Git), or merge it into `main`.
-2. Redeploy (Deployments → ⋯ → Redeploy). The build now only produces the static UI; `api/` is gone.
-3. Check `https://orange-notouch-syndicate.vercel.app/api/health` — it must return the **Render** payload (Neon storage, `realtimeBaseUrl`). Then the proxy works and the Deriv redirect URL did not change.
+The old Vercel team (`orange-notouch-syndicate.vercel.app`) is soft-blocked until ~2026-12-30, so the UI now
+lives on a new Vercel account. The new project must be **Git-connected to this repository** with the branch that
+contains this kit (`vercel.json` holds the `/api/*` and `/auth/callback` proxies to Render):
+
+1. Vercel → **Add New… → Project** → import `mkb08/Orange-1` → **Production Branch**: `arena/8f295485-orange-1`
+   (or `main` once this branch is merged into it) → **Deploy**. Leave Framework Preset as *Vite*, Output `dist`.
+2. After the first deploy: **Settings → Domains** — the domain is `orange-1-9i68.vercel.app`. This is the new
+   **Deriv OAuth redirect**: `https://orange-1-9i68.vercel.app/auth/callback`. Register it on Deriv
+   (app registration → Redirect URL) and set Render env `APP_URL=https://orange-1-9i68.vercel.app`
+   (service → **Environment**), then **Manual Deploy → Deploy latest commit**.
+3. Check `https://orange-1-9i68.vercel.app/api/health` — it must return the **Render** payload (Neon storage, `realtimeBaseUrl`). Then the proxy works.
 
 ### 4. GitHub — keep the free Render service awake
 
@@ -98,6 +108,7 @@ HTTP monitor such as UptimeRobot at a 5–10 minute interval. Skip this step ent
 | Symptom | Cause / fix |
 | --- | --- |
 | `…vercel.app/api/health` returns 502/504 | Render is asleep or `vercel.json` points at the wrong host. Open the Render URL directly; fix the URL; wait ~60 s after idle. |
+| Header shows "Client ID 1089" and the router pool spins forever | The page never reached `/api/health`, so it kept the default app id. The Vercel project is serving static files without the `vercel.json` proxies: the deployed commit predates the kit, or the project is not the Git-connected one for this repo. Open `…vercel.app/api/health` directly — anything other than the Render JSON means the proxy is missing. |
 | UI works but "Real-Time WebSocket" never connects | `/api/health` → `realtimeBaseUrl` must be the Render `wss://` host; Render must be awake. The HTTP step loop keeps the panel working meanwhile. |
 | Deriv OAuth: `redirect_uri` mismatch | The redirect is derived from the page origin, so it must be the Vercel URL. Do not set `DERIV_REDIRECT_URI` on Render to something else; `APP_URL` should be the Vercel URL. |
 | Render log: `Could not open the ledger database (DATABASE_URL unset)` | Add `DATABASE_URL` in the service's Environment tab and redeploy. Use the **pooled** Neon URL. |
