@@ -1,4 +1,4 @@
-import { appConfig } from './config.ts';
+import { appConfig, sanitizeFixedStakeUsd } from './config.ts';
 import {
   computeFptSurvivalProbability,
   computeNotouchExpectedValue,
@@ -105,6 +105,7 @@ export interface MatrixCellEvaluation extends MatrixCellSpec {
   banditUcbScore: number;
   compositeScore: number;
   kellyStakeUsd: number;
+  fixedStakeLocked: true;
   vetoed: boolean;
   vetoReasons: string[];
   features: MatrixFeatureVector;
@@ -528,7 +529,8 @@ export function evaluateBaselineCell(params: {
     driftPerSec: 0,
   });
 
-  const askPrice = liveQuote?.askPrice ?? stakeUsd;
+  const lockedStakeUsd = sanitizeFixedStakeUsd(stakeUsd, appConfig.windowDoctrine.fixedStakeUsd);
+  const askPrice = liveQuote?.askPrice ?? lockedStakeUsd;
   const estimatedPayout =
     liveQuote?.payout ??
     estimateSyntheticNotouchPayout({ fptSurvivalProb: marketImpliedSurvival, stake: askPrice }).payout;
@@ -542,11 +544,9 @@ export function evaluateBaselineCell(params: {
   const features = extractCellFeatures(spec, metrics, fptSurvivalProb);
   const archetype = classifyTacticalArchetype(metrics, spec.direction);
 
-  // Fractional Kelly cap
-  const b = ev.netProfit / Math.max(askPrice, 1e-6);
-  const rawKelly = b > 0 ? Math.max(0, (fptSurvivalProb * b - (1 - fptSurvivalProb)) / b) : 0;
-  const kellyFraction = Math.min(appConfig.windowDoctrine.fractionalKellyCap, rawKelly * 0.25);
-  const kellyStakeUsd = Math.round(Math.max(1, kellyFraction * 1000) * 100) / 100;
+  // Stake is strictly locked to the operator-configured Fixed Stake.
+  // AI agents and Kelly formulas are forbidden from altering or bypassing it.
+  const kellyStakeUsd = lockedStakeUsd;
 
   return {
     ...spec,
@@ -560,6 +560,7 @@ export function evaluateBaselineCell(params: {
     expectedValue: ev.expectedValue,
     evRatio: ev.evRatio,
     kellyStakeUsd,
+    fixedStakeLocked: true,
     features,
   };
 }

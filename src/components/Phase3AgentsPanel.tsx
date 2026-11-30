@@ -444,7 +444,7 @@ export const Phase3AgentsPanel: React.FC<Phase3AgentsPanelProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Kelly Stake</div>
+                  <div className="text-slate-500">Fixed Stake (Locked)</div>
                   <div className="mt-0.5 text-base font-semibold text-slate-900">
                     ${consensus.recommendedStakeUsd.toFixed(2)}
                   </div>

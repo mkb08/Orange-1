@@ -439,8 +439,12 @@ export class ChimeraSelfLearningEngine {
     stakeUsd?: number;
     liveQuotesByBarrier?: Map<string, { askPrice: number; payout: number; spot: number }>;
   }): MatrixCellEvaluation[] {
-    const { specs, metrics, stakeUsd = appConfig.windowDoctrine.defaultStakeUsd, liveQuotesByBarrier } =
-      params;
+    const {
+      specs,
+      metrics,
+      stakeUsd = this.collector.getOperatorFixedStakeUsd(appConfig.windowDoctrine.fixedStakeUsd),
+      liveQuotesByBarrier,
+    } = params;
 
     const evaluations: MatrixCellEvaluation[] = specs.map((spec) => {
       const liveQuote = liveQuotesByBarrier?.get(spec.barrierOffset);
@@ -491,8 +495,9 @@ export class ChimeraSelfLearningEngine {
     ticks: TickPoint[];
     tradedCount?: number;
     agentVotesForWindow?: number[];
+    stakeUsd?: number;
   }): WindowAutopsyReport {
-    const { symbol, windowId, ticks, tradedCount = 0, agentVotesForWindow } = params;
+    const { symbol, windowId, ticks, tradedCount = 0, agentVotesForWindow, stakeUsd } = params;
     const sorted = [...ticks].sort((a, b) => a.epochMs - b.epochMs);
     if (sorted.length < 4) {
       throw new Error(`Insufficient ticks (${sorted.length}) for counterfactual replay on ${symbol} window ${windowId}.`);
@@ -536,7 +541,8 @@ export class ChimeraSelfLearningEngine {
     // Test every candidate entry second across the Last-3-Minutes zone (every 15s stride to cover Early/Mid/Ultra cleanly)
     const entrySeconds = [120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285];
     const cfRows: CounterfactualReplayRow[] = [];
-    const stake = appConfig.windowDoctrine.defaultStakeUsd;
+    const stake =
+      stakeUsd ?? this.collector.getOperatorFixedStakeUsd(appConfig.windowDoctrine.fixedStakeUsd);
 
     let survivedCount = 0;
     let touchedCount = 0;

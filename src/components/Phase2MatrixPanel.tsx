@@ -395,7 +395,7 @@ export const Phase2MatrixPanel: React.FC = () => {
                 <th className="py-2 pr-3 font-medium text-right">Bayes Floor</th>
                 <th className="py-2 pr-3 font-medium text-right">Calibrated</th>
                 <th className="py-2 pr-3 font-medium text-right">Est. EV</th>
-                <th className="py-2 pr-3 font-medium text-right">Kelly Stake</th>
+                <th className="py-2 pr-3 font-medium text-right">Fixed Stake (Locked)</th>
                 <th className="py-2 font-medium text-right">Gate</th>
               </tr>
             </thead>

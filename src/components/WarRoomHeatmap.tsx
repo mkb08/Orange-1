@@ -162,7 +162,7 @@ export const WarRoomHeatmap: React.FC<WarRoomHeatmapProps> = ({ cells }) => {
               {selectedCell.cellKey}
             </span>
             <span className="font-mono-tabular text-slate-600">
-              Break-even {(selectedCell.breakEvenSurvivalProb * 100).toFixed(1)}% · Kelly ${selectedCell.kellyStakeUsd.toFixed(2)}
+              Break-even {(selectedCell.breakEvenSurvivalProb * 100).toFixed(1)}% · Fixed Stake ${selectedCell.kellyStakeUsd.toFixed(2)} (Locked)
             </span>
           </div>
           {selectedCell.vetoed && selectedCell.vetoReason && (

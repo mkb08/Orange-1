@@ -12,6 +12,7 @@ interface NotouchScannerPanelProps {
 }
 
 const DEFAULT_SYMBOLS = ['R_100', 'R_75', 'R_50', 'R_25', 'R_10', '1HZ100V', '1HZ75V', '1HZ50V'];
+const OPERATOR_STAKE_STORAGE_KEY = 'notouch_operator_fixed_stake_usd';
 
 export const NotouchScannerPanel: React.FC<NotouchScannerPanelProps> = ({
   sessionId,
@@ -24,7 +25,17 @@ export const NotouchScannerPanel: React.FC<NotouchScannerPanelProps> = ({
   const [selectedSymbol, setSelectedSymbol] = useState('R_100');
   const [duration, setDuration] = useState('3');
   const [durationUnit, setDurationUnit] = useState<'m' | 's' | 't'>('m');
-  const [stake, setStake] = useState('10');
+  const [stake, setStake] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem(OPERATOR_STAKE_STORAGE_KEY);
+      if (saved && Number.isFinite(Number(saved)) && Number(saved) >= 0.35) {
+        return String(Math.round(Number(saved) * 100) / 100);
+      }
+    } catch {
+      // ignore storage error
+    }
+    return '10';
+  });
 
   const [loading, setLoading] = useState(false);
   const [proposals, setProposals] = useState<NotouchProposalItem[]>([]);

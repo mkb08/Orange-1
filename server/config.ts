@@ -33,6 +33,8 @@ export interface AppConfig {
     maxConcurrentProposals: number;
     minExpectedValueThreshold: number;
     defaultStakeUsd: number;
+    fixedStakeUsd: number;
+    stakeLockedByOperator: true;
     fractionalKellyCap: number;
   };
   llm: {
@@ -69,6 +71,18 @@ export function parseApiKeyList(...sources: Array<string | undefined>): string[]
   return keys;
 }
 
+export const MIN_FIXED_STAKE_USD = 0.35;
+export const MAX_FIXED_STAKE_USD = 100_000;
+
+export function sanitizeFixedStakeUsd(raw: unknown, fallback = 10): number {
+  const num = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  if (!Number.isFinite(num) || num < MIN_FIXED_STAKE_USD) {
+    return Math.round(Math.max(MIN_FIXED_STAKE_USD, fallback) * 100) / 100;
+  }
+  const clamped = Math.min(MAX_FIXED_STAKE_USD, Math.max(MIN_FIXED_STAKE_USD, num));
+  return Math.round(clamped * 100) / 100;
+}
+
 export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const port = Number.parseInt(env.PORT || '3000', 10) || 3000;
   const rawAppUrl = (env.APP_URL && !env.APP_URL.startsWith('MY_') ? env.APP_URL : `http://localhost:${port}`).replace(
@@ -81,6 +95,8 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const derivOauthClientSecret = (env.DERIV_OAUTH_CLIENT_SECRET || env.DERIV_CLIENT_SECRET || '').trim();
   const explicitRedirect = (env.DERIV_REDIRECT_URI || '').trim();
   const redirectUri = explicitRedirect || `${rawAppUrl}/auth/callback`;
+
+  const fixedStakeUsd = sanitizeFixedStakeUsd(env.FIXED_STAKE_USD, 10);
 
   return {
     port,
@@ -112,7 +128,9 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       lastEntryCutoffSeconds: 295,
       maxConcurrentProposals: 12,
       minExpectedValueThreshold: 0.02,
-      defaultStakeUsd: 10,
+      defaultStakeUsd: fixedStakeUsd,
+      fixedStakeUsd,
+      stakeLockedByOperator: true,
       fractionalKellyCap: 0.05,
     },
     llm: {

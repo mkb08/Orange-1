@@ -1,5 +1,10 @@
 import { EventEmitter } from 'node:events';
-import { appConfig } from './config.ts';
+import {
+  appConfig,
+  MAX_FIXED_STAKE_USD,
+  MIN_FIXED_STAKE_USD,
+  sanitizeFixedStakeUsd,
+} from './config.ts';
 import {
   conveneSyndicateDebate,
   evaluateAgent16Guardian,
@@ -57,6 +62,7 @@ export interface WarRoomPosition {
   durationSec: number;
   expirySecInWindow: number;
   stakeUsd: number;
+  fixedStakeLocked: true;
   payoutUsd: number;
   entrySpot: number;
   currentSpot: number;
@@ -82,6 +88,7 @@ export interface MatrixHeatmapCell {
   expectedValue: number;
   evRatio: number;
   kellyStakeUsd: number;
+  fixedStakeLocked: true;
   vetoed: boolean;
   vetoReason: string | null;
 }
@@ -92,6 +99,8 @@ export interface WarRoomStateSnapshot {
   scenario: WarRoomScenario;
   executionMode: WarRoomExecutionMode;
   useLlm: boolean;
+  fixedStakeUsd: number;
+  stakeLockedByOperator: true;
   stepIntervalSec: number;
   clock: WindowClockState;
   metrics: ReconMetrics | null;
@@ -142,6 +151,7 @@ export function buildMatrixHeatmapCells(rankedCells: MatrixCellEvaluation[]): Ma
     expectedValue: c.expectedValue,
     evRatio: c.evRatio,
     kellyStakeUsd: c.kellyStakeUsd,
+    fixedStakeLocked: true,
     vetoed: c.vetoed,
     vetoReason: c.vetoReasons[0] ?? null,
   }));
@@ -159,6 +169,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
   private scenario: WarRoomScenario = 'theta_compression';
   private executionMode: WarRoomExecutionMode = 'PAPER_SANDBOX';
   private useLlm = false;
+  private operatorFixedStakeUsd: number;
   private stepSecIncrement = 5;
   private loopDelayMs = 900;
 
@@ -195,9 +206,51 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     super();
     this.collector = collector;
     this.learningEngine = learningEngine;
+    this.operatorFixedStakeUsd = this.collector.getOperatorFixedStakeUsd(
+      appConfig.windowDoctrine.fixedStakeUsd,
+    );
     const baseClock = getWindowClockState();
     this.currentWindowId = baseClock.windowId;
     this.resetWindowBuffer(this.currentWindowId, this.symbol);
+  }
+
+  /**
+   * Returns the operator-locked Fixed Stake (USD).
+   * AI agents, CHIMERA self-learning, and Kelly sizing are strictly prohibited from modifying this value.
+   */
+  public getOperatorFixedStakeUsd(): number {
+    return this.operatorFixedStakeUsd;
+  }
+
+  /**
+   * Operator-only setter for the Fixed Stake (USD).
+   * Rejects non-finite or out-of-range stakes instead of letting agents/callers pass invalid amounts.
+   */
+  public setOperatorFixedStakeUsd(rawStakeUsd: number): WarRoomStateSnapshot {
+    if (
+      typeof rawStakeUsd !== 'number' ||
+      !Number.isFinite(rawStakeUsd) ||
+      rawStakeUsd < MIN_FIXED_STAKE_USD ||
+      rawStakeUsd > MAX_FIXED_STAKE_USD
+    ) {
+      throw new Error(
+        `Invalid fixed stake ($${String(rawStakeUsd)}). Must be between $${MIN_FIXED_STAKE_USD.toFixed(2)} and $${MAX_FIXED_STAKE_USD.toLocaleString()}.`,
+      );
+    }
+    const sanitized = sanitizeFixedStakeUsd(rawStakeUsd, this.operatorFixedStakeUsd);
+    const changed = sanitized !== this.operatorFixedStakeUsd;
+    this.operatorFixedStakeUsd = this.collector.setOperatorFixedStakeUsd(sanitized);
+    if (changed) {
+      this.pushMessage(
+        'Operator Risk Desk',
+        'CHRONOMETRY',
+        'info',
+        `Fixed Stake LOCKED by operator at $${this.operatorFixedStakeUsd.toFixed(2)} USD. AI agents & Kelly sizing cannot alter or bypass this stake.`,
+      );
+    }
+    const snapshot = this.getSnapshot();
+    this.emit('warroom:state', snapshot);
+    return snapshot;
   }
 
   private resetWindowBuffer(windowId: number, symbol: string): void {
@@ -280,6 +333,8 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       scenario: this.scenario,
       executionMode: this.executionMode,
       useLlm: this.useLlm,
+      fixedStakeUsd: this.operatorFixedStakeUsd,
+      stakeLockedByOperator: true,
       stepIntervalSec: this.stepSecIncrement,
       clock,
       metrics: this.latestMetrics,
@@ -312,6 +367,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     scenario?: WarRoomScenario;
     executionMode?: WarRoomExecutionMode;
     useLlm?: boolean;
+    fixedStakeUsd?: number;
     sessionClient?: DerivOAuthAndWsClient | null;
     loopDelayMs?: number;
   }): WarRoomStateSnapshot {
@@ -319,6 +375,9 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     if (options?.scenario) this.scenario = options.scenario;
     if (options?.executionMode) this.executionMode = options.executionMode;
     if (typeof options?.useLlm === 'boolean') this.useLlm = options.useLlm;
+    if (typeof options?.fixedStakeUsd === 'number') {
+      this.setOperatorFixedStakeUsd(options.fixedStakeUsd);
+    }
     if (options?.sessionClient !== undefined) this.activeSessionClient = options.sessionClient;
     if (typeof options?.loopDelayMs === 'number' && options.loopDelayMs >= 200) {
       this.loopDelayMs = options.loopDelayMs;
@@ -333,7 +392,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       'Agent 1 — Window Chronometrist',
       'CHRONOMETRY',
       'info',
-      `Live War Room started on ${this.symbol} (${this.scenario}, mode=${this.executionMode}). Monitoring 5-minute cycle.`,
+      `Live War Room started on ${this.symbol} (${this.scenario}, mode=${this.executionMode}, Fixed Stake=$${this.operatorFixedStakeUsd.toFixed(2)} LOCKED). Monitoring 5-minute cycle.`,
     );
 
     this.loopTimer = setInterval(() => {
@@ -375,6 +434,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     scenario?: WarRoomScenario;
     executionMode?: WarRoomExecutionMode;
     useLlm?: boolean;
+    fixedStakeUsd?: number;
     sessionClient?: DerivOAuthAndWsClient | null;
   }): WarRoomStateSnapshot {
     const symbolChanged = options.symbol && options.symbol !== this.symbol;
@@ -382,6 +442,9 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     if (options.scenario) this.scenario = options.scenario;
     if (options.executionMode) this.executionMode = options.executionMode;
     if (typeof options.useLlm === 'boolean') this.useLlm = options.useLlm;
+    if (typeof options.fixedStakeUsd === 'number') {
+      this.setOperatorFixedStakeUsd(options.fixedStakeUsd);
+    }
     if (options.sessionClient !== undefined) this.activeSessionClient = options.sessionClient;
 
     if (symbolChanged && !this.activePosition) {
@@ -469,6 +532,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
 
       // Inside Last-3-Minutes zone: update Matrix Heatmap and convene 20-agent debate every 15s (or immediately on gate open)
       if (clock.sniperGateOpen) {
+        const lockedStakeUsd = this.getOperatorFixedStakeUsd();
         const specs = buildLast3MinutesMatrixSpecs({
           symbol: this.symbol,
           clock,
@@ -477,6 +541,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
         const ranked = this.learningEngine.evaluateAndRankMatrix({
           specs,
           metrics: this.latestMetrics,
+          stakeUsd: lockedStakeUsd,
         });
         this.heatmapCells = buildMatrixHeatmapCells(ranked);
 
@@ -498,6 +563,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
               derivStatus,
               openContracts,
               requireAuthorizedAccountForTrade: this.executionMode === 'LIVE_DERIV',
+              fixedStakeUsd: lockedStakeUsd,
             },
             { useLlm: this.useLlm },
           );
@@ -542,9 +608,13 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
 
   private async openNotouchTrade(
     candidate: MatrixCellEvaluation,
-    consensus: ArbiterConsensusResult,
+    _consensus: ArbiterConsensusResult,
   ): Promise<void> {
-    let stakeUsd = Math.round(Math.max(1, consensus.recommendedStakeUsd || candidate.kellyStakeUsd) * 100) / 100;
+    // HARD OPERATOR STAKE LOCK:
+    // Always enforce the operator's fixed stake directly from operator config.
+    // Any recommendedStakeUsd / kellyStakeUsd / LLM output from AI agents is completely ignored.
+    const lockedStakeUsd = this.getOperatorFixedStakeUsd();
+    let stakeUsd = lockedStakeUsd;
     const metrics = this.latestMetrics!;
     const entryElapsedSec = this.currentElapsedSec;
     let actualDurationSec = candidate.durationSec;
@@ -566,10 +636,16 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
           barrier: candidate.barrierOffset,
           duration: candidate.durationValue,
           durationUnit: candidate.durationUnit,
-          amount: stakeUsd,
+          amount: lockedStakeUsd,
           basis: 'stake',
         });
-        const maxBuyPrice = Math.round(quote.askPrice * 1.02 * 100) / 100;
+        const hardMaxStakeCap = Math.round(lockedStakeUsd * 1.02 * 100) / 100;
+        if (quote.askPrice > hardMaxStakeCap) {
+          throw new Error(
+            `Fixed Stake Lock Guard: broker quote askPrice ($${quote.askPrice.toFixed(2)}) exceeds operator locked fixed stake ($${lockedStakeUsd.toFixed(2)}). Order aborted.`,
+          );
+        }
+        const maxBuyPrice = Math.min(Math.round(quote.askPrice * 1.02 * 100) / 100, hardMaxStakeCap);
         const bought = await this.activeSessionClient.buyNotouchContract(quote.id, maxBuyPrice);
         contractId = bought.contractId;
         stakeUsd = Math.round(bought.buyPrice * 100) / 100;
@@ -613,6 +689,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       durationSec: actualDurationSec,
       expirySecInWindow,
       stakeUsd,
+      fixedStakeLocked: true,
       payoutUsd: actualPayout,
       entrySpot: actualEntrySpot,
       currentSpot: actualEntrySpot,
@@ -647,7 +724,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       'Agent 3 & Agent 15 — Execution Desk',
       'EXECUTION',
       'positive',
-      `OPENED #${pos.contractId} (${modeUsed}): ${pos.symbol} ${pos.direction} ${pos.barrierOffset} (Barrier ${pos.barrierPrice.toFixed(2)}, ${actualDurationSpec}), Stake $${pos.stakeUsd.toFixed(2)} -> Payout $${pos.payoutUsd.toFixed(2)}. Agent 16 Guardian armed.`,
+      `OPENED #${pos.contractId} (${modeUsed}): ${pos.symbol} ${pos.direction} ${pos.barrierOffset} (Barrier ${pos.barrierPrice.toFixed(2)}, ${actualDurationSpec}), Fixed Stake $${pos.stakeUsd.toFixed(2)} [LOCKED] -> Payout $${pos.payoutUsd.toFixed(2)}. Agent 16 Guardian armed.`,
     );
   }
 
@@ -843,6 +920,7 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
       ticks: this.windowTicks,
       tradedCount: this.tradesInCurrentWindow,
       agentVotesForWindow: this.lastAgentVotesForWindow,
+      stakeUsd: this.operatorFixedStakeUsd,
     });
     this.lastAutopsy = autopsy;
 
@@ -866,12 +944,19 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     symbol?: string;
     scenario?: WarRoomScenario;
     useLlm?: boolean;
+    fixedStakeUsd?: number;
   }): Promise<WarRoomStateSnapshot> {
-    if (options?.symbol || options?.scenario || typeof options?.useLlm === 'boolean') {
+    if (
+      options?.symbol ||
+      options?.scenario ||
+      typeof options?.useLlm === 'boolean' ||
+      typeof options?.fixedStakeUsd === 'number'
+    ) {
       this.configure({
         symbol: options.symbol,
         scenario: options.scenario,
         useLlm: options.useLlm,
+        fixedStakeUsd: options.fixedStakeUsd,
       });
     }
     if (this.currentElapsedSec > 0) {

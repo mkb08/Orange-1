@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket as WsClient } from 'ws';
 import { Type } from '@google/genai';
-import { appConfig } from './server/config.ts';
+import { appConfig, MAX_FIXED_STAKE_USD, MIN_FIXED_STAKE_USD } from './server/config.ts';
 import { brainRouter } from './server/brainRouter.ts';
 import {
   buildDerivOAuthUrl,
@@ -272,8 +272,46 @@ export function createExpressApp(): express.Express {
       patAppId: appConfig.deriv.patAppId || null,
       redirectUri: appConfig.deriv.redirectUri,
       windowSeconds: appConfig.windowDoctrine.windowSeconds,
+      fixedStakeUsd: warRoomCouncil.getOperatorFixedStakeUsd(),
+      stakeLockedByOperator: true,
       vercel: Boolean(process.env.VERCEL),
     });
+  });
+
+  // Operator-Only Fixed Stake Configuration (AI agents, Kelly sizing & CHIMERA cannot alter or bypass)
+  app.get('/api/config/stake', (_req, res) => {
+    res.json({
+      fixedStakeUsd: warRoomCouncil.getOperatorFixedStakeUsd(),
+      stakeLockedByOperator: true,
+      minStakeUsd: MIN_FIXED_STAKE_USD,
+      maxStakeUsd: MAX_FIXED_STAKE_USD,
+    });
+  });
+
+  app.post('/api/config/stake', (req, res) => {
+    const raw = req.body?.fixedStakeUsd ?? req.body?.stakeUsd ?? req.body?.stake;
+    const parsed = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+    if (!Number.isFinite(parsed) || parsed < MIN_FIXED_STAKE_USD || parsed > MAX_FIXED_STAKE_USD) {
+      res.status(400).json({
+        error: `fixedStakeUsd must be a valid number between $${MIN_FIXED_STAKE_USD.toFixed(2)} and $${MAX_FIXED_STAKE_USD.toLocaleString()}.`,
+      });
+      return;
+    }
+    try {
+      const warRoomState = warRoomCouncil.setOperatorFixedStakeUsd(parsed);
+      res.json({
+        ok: true,
+        fixedStakeUsd: warRoomState.fixedStakeUsd,
+        stakeLockedByOperator: true,
+        minStakeUsd: MIN_FIXED_STAKE_USD,
+        maxStakeUsd: MAX_FIXED_STAKE_USD,
+        warRoomState,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update fixed stake.',
+      });
+    }
   });
 
   interface PkceBrowserFallbackPayload {
@@ -1171,7 +1209,12 @@ export function createExpressApp(): express.Express {
       | 's'
       | 'm'
       | 'h';
-    const amount = Math.min(1000, Math.max(1, Number(req.query.amount || 10) || 10));
+    const defaultStake = warRoomCouncil.getOperatorFixedStakeUsd();
+    const rawAmount = req.query.amount !== undefined ? Number(req.query.amount) : defaultStake;
+    const amount = Math.min(
+      MAX_FIXED_STAKE_USD,
+      Math.max(MIN_FIXED_STAKE_USD, Number.isFinite(rawAmount) && rawAmount >= MIN_FIXED_STAKE_USD ? rawAmount : defaultStake),
+    );
     const currency = client.getStatus().activeCurrency || 'USD';
 
     try {
@@ -1480,12 +1523,19 @@ export function createExpressApp(): express.Express {
 
     const metrics = computeReconMetrics(symbol, evalClock.windowId, ticks, evalClock.nowMs);
     const specs = buildLast3MinutesMatrixSpecs({ symbol, clock: evalClock, metrics });
-    const rankedCells = learningEngine.evaluateAndRankMatrix({ specs, metrics });
+    const lockedStakeUsd = warRoomCouncil.getOperatorFixedStakeUsd();
+    const rankedCells = learningEngine.evaluateAndRankMatrix({
+      specs,
+      metrics,
+      stakeUsd: lockedStakeUsd,
+    });
 
     res.json({
       clock: evalClock,
       metrics,
       rankedCells,
+      fixedStakeUsd: lockedStakeUsd,
+      stakeLockedByOperator: true,
       totalCells: rankedCells.length,
       eligibleCells: rankedCells.filter((c) => !c.vetoed).length,
     });
@@ -1504,6 +1554,7 @@ export function createExpressApp(): express.Express {
       windowId: baseWindowId,
       ticks,
       tradedCount: 0,
+      stakeUsd: warRoomCouncil.getOperatorFixedStakeUsd(),
     });
 
     res.json({
@@ -1553,7 +1604,12 @@ export function createExpressApp(): express.Express {
 
     const metrics = computeReconMetrics(symbol, evalClock.windowId, ticks, evalClock.nowMs);
     const specs = buildLast3MinutesMatrixSpecs({ symbol, clock: evalClock, metrics });
-    const rankedCells = learningEngine.evaluateAndRankMatrix({ specs, metrics });
+    const lockedStakeUsd = warRoomCouncil.getOperatorFixedStakeUsd();
+    const rankedCells = learningEngine.evaluateAndRankMatrix({
+      specs,
+      metrics,
+      stakeUsd: lockedStakeUsd,
+    });
     const candidate = rankedCells[0];
 
     const consensus = await conveneSyndicateDebate(
@@ -1567,6 +1623,7 @@ export function createExpressApp(): express.Express {
         derivStatus: sessionCtx ? sessionCtx.derivClient.getStatus() : null,
         openContracts: sessionCtx ? sessionCtx.derivClient.getOpenContracts() : [],
         requireAuthorizedAccountForTrade: requireAuth,
+        fixedStakeUsd: lockedStakeUsd,
       },
       { useLlm },
     );
@@ -1576,6 +1633,8 @@ export function createExpressApp(): express.Express {
       metrics,
       candidate,
       consensus,
+      fixedStakeUsd: lockedStakeUsd,
+      stakeLockedByOperator: true,
     });
   });
 
@@ -1633,6 +1692,19 @@ export function createExpressApp(): express.Express {
     res.json(warRoomCouncil.getSnapshot());
   });
 
+  const parseOptionalOperatorStake = (body: unknown): number | undefined => {
+    if (!body || typeof body !== 'object') return undefined;
+    const raw = (body as Record<string, unknown>).fixedStakeUsd;
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+    if (!Number.isFinite(num) || num < MIN_FIXED_STAKE_USD || num > MAX_FIXED_STAKE_USD) {
+      throw new Error(
+        `fixedStakeUsd must be between $${MIN_FIXED_STAKE_USD.toFixed(2)} and $${MAX_FIXED_STAKE_USD.toLocaleString()}.`,
+      );
+    }
+    return num;
+  };
+
   app.post('/api/phase4/warroom/start', (req, res) => {
     const bearer = extractBearerToken(req);
     const sessionCtx = resolveSession(bearer);
@@ -1649,11 +1721,13 @@ export function createExpressApp(): express.Express {
     }
 
     try {
+      const fixedStakeUsd = parseOptionalOperatorStake(req.body);
       const snap = warRoomCouncil.start({
         symbol,
         scenario,
         executionMode,
         useLlm,
+        fixedStakeUsd,
         sessionClient: sessionCtx ? sessionCtx.derivClient : null,
       });
       res.json(snap);
@@ -1679,17 +1753,25 @@ export function createExpressApp(): express.Express {
       return;
     }
 
-    if (req.body?.symbol || req.body?.scenario || req.body?.executionMode || typeof req.body?.useLlm === 'boolean') {
-      warRoomCouncil.configure({
-        symbol: typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : undefined,
-        scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
-        executionMode: requestedMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : requestedMode === 'PAPER_SANDBOX' ? 'PAPER_SANDBOX' : undefined,
-        useLlm: typeof req.body?.useLlm === 'boolean' ? req.body.useLlm : undefined,
-        sessionClient: sessionCtx ? sessionCtx.derivClient : null,
-      });
-    }
-    const deltaSec = Math.min(60, Math.max(1, Number.parseInt(String(req.body?.deltaSec ?? '15'), 10) || 15));
     try {
+      const fixedStakeUsd = parseOptionalOperatorStake(req.body);
+      if (
+        req.body?.symbol ||
+        req.body?.scenario ||
+        req.body?.executionMode ||
+        typeof req.body?.useLlm === 'boolean' ||
+        typeof fixedStakeUsd === 'number'
+      ) {
+        warRoomCouncil.configure({
+          symbol: typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : undefined,
+          scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
+          executionMode: requestedMode === 'LIVE_DERIV' ? 'LIVE_DERIV' : requestedMode === 'PAPER_SANDBOX' ? 'PAPER_SANDBOX' : undefined,
+          useLlm: typeof req.body?.useLlm === 'boolean' ? req.body.useLlm : undefined,
+          fixedStakeUsd,
+          sessionClient: sessionCtx ? sessionCtx.derivClient : null,
+        });
+      }
+      const deltaSec = Math.min(60, Math.max(1, Number.parseInt(String(req.body?.deltaSec ?? '15'), 10) || 15));
       const snap = await warRoomCouncil.stepCycle(deltaSec);
       res.json(snap);
     } catch (err) {
@@ -1711,11 +1793,13 @@ export function createExpressApp(): express.Express {
     }
 
     try {
+      const fixedStakeUsd = parseOptionalOperatorStake(req.body);
       warRoomCouncil.configure({
         symbol: typeof req.body?.symbol === 'string' && req.body.symbol.trim() ? req.body.symbol.trim() : undefined,
         scenario: typeof req.body?.scenario === 'string' ? (req.body.scenario as WarRoomScenario) : undefined,
         executionMode: requestedMode,
         useLlm: Boolean(req.body?.useLlm),
+        fixedStakeUsd,
         sessionClient: sessionCtx ? sessionCtx.derivClient : null,
       });
       const snap = await warRoomCouncil.runFullWindowSimulation();

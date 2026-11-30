@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FastForward, Pause, Play, ShieldAlert, SkipForward, TrendingUp } from 'lucide-react';
+import { FastForward, Lock, Pause, Play, ShieldAlert, SkipForward, TrendingUp } from 'lucide-react';
 import { WarRoomHeatmap, type HeatmapCellItem } from './WarRoomHeatmap';
+
+const OPERATOR_STAKE_STORAGE_KEY = 'notouch_operator_fixed_stake_usd';
 
 interface WarRoomMessageItem {
   id: string;
@@ -48,6 +50,8 @@ interface WarRoomStatePayload {
   scenario: 'theta_compression' | 'post_sweep_exhaustion' | 'unilateral_drift_up' | 'vol_expansion_spike';
   executionMode: 'PAPER_SANDBOX' | 'LIVE_DERIV';
   useLlm: boolean;
+  fixedStakeUsd?: number;
+  stakeLockedByOperator?: boolean;
   clock: {
     windowId: number;
     elapsedSec: number;
@@ -117,6 +121,30 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
   const [scenario, setScenario] = useState<WarRoomStatePayload['scenario']>('theta_compression');
   const [executionMode, setExecutionMode] = useState<'PAPER_SANDBOX' | 'LIVE_DERIV'>('PAPER_SANDBOX');
   const [useLlm, setUseLlm] = useState(false);
+  const [fixedStakeInput, setFixedStakeInput] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem(OPERATOR_STAKE_STORAGE_KEY);
+      if (saved && Number.isFinite(Number(saved)) && Number(saved) >= 0.35) {
+        return String(Math.round(Number(saved) * 100) / 100);
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return '10';
+  });
+  const [lockedStakeUsd, setLockedStakeUsd] = useState<number>(() => {
+    try {
+      const saved = window.localStorage.getItem(OPERATOR_STAKE_STORAGE_KEY);
+      if (saved && Number.isFinite(Number(saved)) && Number(saved) >= 0.35) {
+        return Math.round(Number(saved) * 100) / 100;
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return 10;
+  });
+  const [savingStake, setSavingStake] = useState(false);
+  const [stakeSavedMsg, setStakeSavedMsg] = useState<string | null>(null);
   const [streamFilter, setStreamFilter] = useState<'ALL' | 'TRADES' | 'AUTOPSY'>('ALL');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -127,19 +155,100 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
 
   const loadState = useCallback(async () => {
     try {
-      const res = await fetch('/api/phase4/warroom/state');
-      if (res.ok) {
-        const snap = (await res.json()) as WarRoomStatePayload;
+      const [stateRes, stakeRes] = await Promise.all([
+        fetch('/api/phase4/warroom/state'),
+        fetch('/api/config/stake'),
+      ]);
+      let serverStake: number | null = null;
+      if (stakeRes.ok) {
+        const stakeData = await stakeRes.json();
+        if (typeof stakeData.fixedStakeUsd === 'number' && Number.isFinite(stakeData.fixedStakeUsd)) {
+          serverStake = stakeData.fixedStakeUsd;
+        }
+      }
+      if (stateRes.ok) {
+        const snap = (await stateRes.json()) as WarRoomStatePayload;
         setState(snap);
         setSymbol(snap.symbol);
         setScenario(snap.scenario);
         setExecutionMode(snap.executionMode);
         setUseLlm(snap.useLlm);
+        if (typeof snap.fixedStakeUsd === 'number' && Number.isFinite(snap.fixedStakeUsd)) {
+          serverStake = snap.fixedStakeUsd;
+        }
+      }
+
+      // If operator saved a custom Fixed Stake locally, re-sync it to the server (handles serverless cold starts)
+      let localSaved: number | null = null;
+      try {
+        const rawLocal = window.localStorage.getItem(OPERATOR_STAKE_STORAGE_KEY);
+        if (rawLocal !== null && rawLocal.trim() !== '') {
+          const parsed = Number(rawLocal);
+          if (Number.isFinite(parsed) && parsed >= 0.35 && parsed <= 100000) {
+            localSaved = Math.round(parsed * 100) / 100;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+
+      if (localSaved !== null && serverStake !== null && Math.abs(localSaved - serverStake) > 0.001) {
+        const syncRes = await fetch('/api/config/stake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fixedStakeUsd: localSaved }),
+        });
+        if (syncRes.ok) {
+          const synced = await syncRes.json();
+          setLockedStakeUsd(synced.fixedStakeUsd);
+          setFixedStakeInput(String(synced.fixedStakeUsd));
+          if (synced.warRoomState) setState(synced.warRoomState);
+          return;
+        }
+      }
+
+      if (serverStake !== null) {
+        setLockedStakeUsd(serverStake);
+        setFixedStakeInput(String(serverStake));
       }
     } catch {
       // Ignore transient load error
     }
   }, []);
+
+  const saveOperatorFixedStake = async () => {
+    setError(null);
+    setStakeSavedMsg(null);
+    const parsed = Number(fixedStakeInput.trim());
+    if (!Number.isFinite(parsed) || parsed < 0.35 || parsed > 100000) {
+      setError('Fixed Stake must be a valid USD amount between $0.35 and $100,000.');
+      return;
+    }
+    const normalized = Math.round(parsed * 100) / 100;
+    setSavingStake(true);
+    try {
+      const res = await fetch('/api/config/stake', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fixedStakeUsd: normalized }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to lock fixed stake.');
+      setLockedStakeUsd(data.fixedStakeUsd);
+      setFixedStakeInput(String(data.fixedStakeUsd));
+      if (data.warRoomState) setState(data.warRoomState);
+      try {
+        window.localStorage.setItem(OPERATOR_STAKE_STORAGE_KEY, String(data.fixedStakeUsd));
+      } catch {
+        // ignore storage failure
+      }
+      setStakeSavedMsg(`Locked at $${Number(data.fixedStakeUsd).toFixed(2)} — AI agents cannot alter or bypass.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save fixed stake.');
+    } finally {
+      setSavingStake(false);
+    }
+  };
 
   useEffect(() => {
     void loadState();
@@ -166,6 +275,9 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
           const msg = JSON.parse(event.data);
           if (msg.event === 'warroom:state' && msg.data) {
             setState(msg.data);
+            if (typeof msg.data.fixedStakeUsd === 'number' && Number.isFinite(msg.data.fixedStakeUsd)) {
+              setLockedStakeUsd(msg.data.fixedStakeUsd);
+            }
           } else if (msg.event === 'warroom:message' && msg.data) {
             setState((prev) =>
               prev
@@ -219,7 +331,14 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
         const res = await fetch('/api/phase4/warroom/step', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ symbol, scenario, executionMode, useLlm, deltaSec: 15 }),
+          body: JSON.stringify({
+            symbol,
+            scenario,
+            executionMode,
+            useLlm,
+            fixedStakeUsd: lockedStakeUsd,
+            deltaSec: 15,
+          }),
         });
         const data = await res.json();
         if (res.ok) {
@@ -234,7 +353,7 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
       }
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [wsSupported, state?.running, sessionId, symbol, scenario, executionMode, useLlm]);
+  }, [wsSupported, state?.running, sessionId, symbol, scenario, executionMode, useLlm, lockedStakeUsd]);
 
   const callAction = async (endpoint: string, body?: Record<string, unknown>) => {
     setBusy(true);
@@ -287,6 +406,11 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
               <span>{state?.running ? 'Live Council Running' : 'Council Standby'}</span>
               <span aria-hidden="true">·</span>
               <span>{authorized && executionMode === 'LIVE_DERIV' ? 'Live Deriv Mirrored' : 'Paper / Sandbox Stream'}</span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 font-medium text-emerald-700 font-mono-tabular">
+                <Lock className="h-3 w-3" aria-hidden="true" />
+                <span>Fixed Stake ${lockedStakeUsd.toFixed(2)} LOCKED</span>
+              </span>
             </div>
             <h2 className="mt-1 text-xl font-bold text-slate-900">
               Live 20-Agent War Room & Agent 16 Active Guardian
@@ -313,6 +437,7 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                     scenario,
                     executionMode,
                     useLlm,
+                    fixedStakeUsd: lockedStakeUsd,
                   })
                 }
                 disabled={busy}
@@ -331,6 +456,7 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                   scenario,
                   executionMode,
                   useLlm,
+                  fixedStakeUsd: lockedStakeUsd,
                   deltaSec: 20,
                 })
               }
@@ -349,6 +475,7 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                   scenario,
                   executionMode,
                   useLlm,
+                  fixedStakeUsd: lockedStakeUsd,
                 })
               }
               disabled={busy}
@@ -418,8 +545,71 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                 onChange={(e) => setUseLlm(e.target.checked)}
                 className="rounded border-slate-300"
               />
-              <span>Enable Agent 20 Gemini Synthesis</span>
+              <span>Enable Agent 20 LLM Synthesis</span>
             </label>
+          </div>
+        </div>
+
+        <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900">
+                <Lock className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                <span>Operator Fixed Stake Lock (Hard-Enforced)</span>
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                  AI Cannot Change or Bypass
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Every autonomous trade (Paper Sandbox &amp; Live Deriv) strictly uses this exact fixed stake. Kelly sizing, Agent 15/20, LLMs, and CHIMERA-NT are blocked from altering it.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="wr-fixed-stake" className="sr-only">
+                Fixed Stake (USD)
+              </label>
+              <div className="relative flex items-center">
+                <span className="pointer-events-none absolute left-3 text-xs font-semibold text-slate-500">$</span>
+                <input
+                  id="wr-fixed-stake"
+                  type="number"
+                  min={0.35}
+                  max={100000}
+                  step={0.5}
+                  value={fixedStakeInput}
+                  onChange={(e) => {
+                    setFixedStakeInput(e.target.value);
+                    setStakeSavedMsg(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void saveOperatorFixedStake();
+                    }
+                  }}
+                  className="w-32 rounded-lg border border-emerald-300 bg-white pl-7 pr-3 py-1.5 text-sm font-mono-tabular font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void saveOperatorFixedStake()}
+                disabled={savingStake}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{savingStake ? 'Locking...' : 'Lock Fixed Stake'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-mono-tabular text-emerald-900">
+              Active Locked Stake: <strong>${lockedStakeUsd.toFixed(2)} USD</strong> (min $0.35 · max $100,000)
+            </span>
+            {stakeSavedMsg && (
+              <span className="font-medium text-emerald-800">{stakeSavedMsg}</span>
+            )}
           </div>
         </div>
 

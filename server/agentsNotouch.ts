@@ -1,5 +1,5 @@
 import { Type, type Schema } from '@google/genai';
-import { appConfig } from './config.ts';
+import { appConfig, sanitizeFixedStakeUsd } from './config.ts';
 import { brainRouter } from './brainRouter.ts';
 import type { SyndicateDataCollector } from './dataCollector.ts';
 import type {
@@ -57,6 +57,7 @@ export interface ArbiterConsensusResult {
   vetoCount: number;
   hardVetoes: Array<{ agentId: number; name: string; reason: string }>;
   recommendedStakeUsd: number;
+  stakeLockedByOperator: true;
   llmSynthesis?: {
     provider: string;
     model: string;
@@ -225,12 +226,12 @@ export const TWENTY_AGENT_PROFILES: AgentProfile[] = [
   },
   {
     id: 15,
-    name: 'Agent 15 — Fractional Kelly Risk Actuary',
-    role: 'EV & Sizing Actuary',
+    name: 'Agent 15 — EV & Fixed-Stake Risk Actuary',
+    role: 'EV Actuary (Stake Locked)',
     phaseScope: 'RISK_AUDIT',
-    toolName: 'audit_ev_and_kelly_stake',
+    toolName: 'audit_ev_and_fixed_stake_lock',
     canHardVeto: true,
-    mandate: 'Verifies strictly positive EV above safety margin and enforces Fractional Kelly stake caps.',
+    mandate: 'Verifies strictly positive EV above safety margin while strictly honoring the operator-locked Fixed Stake (AI cannot modify stake).',
   },
   {
     id: 16,
@@ -289,6 +290,8 @@ export interface DebateContext {
   derivStatus?: DerivClientStatus | null;
   openContracts?: DerivOpenContract[];
   requireAuthorizedAccountForTrade?: boolean;
+  /** Operator-configured Fixed Stake (USD). AI agents are forbidden from altering or bypassing this value. */
+  fixedStakeUsd?: number;
 }
 
 export function evaluateAgent16Guardian(input: GuardianEvaluationInput): GuardianDecision {
@@ -369,6 +372,10 @@ export function evaluateAgent16Guardian(input: GuardianEvaluationInput): Guardia
 
 export function runAll20QuantitativeAgents(ctx: DebateContext): AgentDebateVote[] {
   const { clock, metrics, candidate, collector, learningEngine, derivStatus, openContracts } = ctx;
+  const lockedStakeUsd = sanitizeFixedStakeUsd(
+    ctx.fixedStakeUsd ?? collector.getOperatorFixedStakeUsd(appConfig.windowDoctrine.fixedStakeUsd),
+    appConfig.windowDoctrine.fixedStakeUsd,
+  );
   const learnSnap = learningEngine.getStateSnapshot();
   const weights = learnSnap.agentWeights;
   const briers = learnSnap.agentBrierEma;
@@ -651,7 +658,7 @@ export function runAll20QuantitativeAgents(ctx: DebateContext): AgentDebateVote[
     `Empirical sandbox across ${stats.totalCounterfactuals} stored Last-3-Min replays estimates ${(backVerifyProb * 100).toFixed(1)}% survival.`,
   );
 
-  // Agent 15: Fractional Kelly Risk Actuary (Hard Veto on negative EV)
+  // Agent 15: EV & Fixed-Stake Risk Actuary (Hard Veto on negative EV; stake strictly locked by operator)
   const evOk = candidate.expectedValue >= learnSnap.evolvedPolicy.minEvMargin * candidate.askPrice;
   const a15 = makeVote(
     15,
@@ -662,10 +669,11 @@ export function runAll20QuantitativeAgents(ctx: DebateContext): AgentDebateVote[
     {
       expectedValue: candidate.expectedValue,
       evRatioPct: Math.round(candidate.evRatio * 1000) / 10,
-      kellyStakeUsd: candidate.kellyStakeUsd,
+      fixedStakeUsd: lockedStakeUsd,
+      stakeLockedByOperator: true,
     },
     evOk
-      ? `Positive EV +$${candidate.expectedValue.toFixed(2)} (${(candidate.evRatio * 100).toFixed(1)}% ROI); Fractional Kelly stake $${candidate.kellyStakeUsd.toFixed(2)}.`
+      ? `Positive EV +$${candidate.expectedValue.toFixed(2)} (${(candidate.evRatio * 100).toFixed(1)}% ROI); Operator Fixed Stake LOCKED at $${lockedStakeUsd.toFixed(2)} (AI cannot alter).`
       : `HARD VETO: Negative/insufficient Expected Value ($${candidate.expectedValue.toFixed(2)}).`,
   );
 
@@ -803,7 +811,7 @@ export function runAll20QuantitativeAgents(ctx: DebateContext): AgentDebateVote[
       ? `WAIT_FOR_GATE: Holding execution until Last-3-Minutes gate opens (currently t=${clock.elapsedSec}s).`
       : hardVetoes.length > 0
         ? `ABORT_VETO: Blocked by ${hardVetoes.length} hard veto(s) — ${hardVetoes[0].reason}`
-        : `EXECUTE_NOTOUCH: Consensus survival ${(weightedSurvivalProb * 100).toFixed(1)}% (> break-even ${(candidate.breakEvenSurvivalProb * 100).toFixed(1)}%), EV +$${candidate.expectedValue.toFixed(2)}, stake $${candidate.kellyStakeUsd.toFixed(2)}.`,
+        : `EXECUTE_NOTOUCH: Consensus survival ${(weightedSurvivalProb * 100).toFixed(1)}% (> break-even ${(candidate.breakEvenSurvivalProb * 100).toFixed(1)}%), EV +$${candidate.expectedValue.toFixed(2)}, Operator Fixed Stake $${lockedStakeUsd.toFixed(2)} (LOCKED).`,
   );
 
   return [...preArbiterVotes, a20];
@@ -824,7 +832,11 @@ export async function conveneSyndicateDebate(
   ctx: DebateContext,
   options?: { useLlm?: boolean },
 ): Promise<ArbiterConsensusResult> {
-  const votes = runAll20QuantitativeAgents(ctx);
+  const lockedStakeUsd = sanitizeFixedStakeUsd(
+    ctx.fixedStakeUsd ?? ctx.collector.getOperatorFixedStakeUsd(appConfig.windowDoctrine.fixedStakeUsd),
+    appConfig.windowDoctrine.fixedStakeUsd,
+  );
+  const votes = runAll20QuantitativeAgents({ ...ctx, fixedStakeUsd: lockedStakeUsd });
   const arbiterVote = votes[19];
   const hardVetoes = votes
     .slice(0, 19)
@@ -856,8 +868,8 @@ export async function conveneSyndicateDebate(
       }>({
         tier: 'fast',
         systemInstruction:
-          'You are Agent 20 (Supreme Consensus Arbiter) of a 20-agent quantitative Deriv NOTOUCH trading syndicate operating inside the Last-3-Minutes window. Synthesize the 20 agent quantitative reports concisely in 2 sentences.',
-        prompt: `Symbol: ${ctx.candidate.symbol} | Cell: ${ctx.candidate.cellKey} | Quant Verdict: ${verdict}\n${compactBrief}`,
+          `You are Agent 20 (Supreme Consensus Arbiter) of a 20-agent quantitative Deriv NOTOUCH trading syndicate operating inside the Last-3-Minutes window. Stake size is strictly operator-locked at $${lockedStakeUsd.toFixed(2)} and CANNOT be altered, scaled, or bypassed by any AI agent. Synthesize the 20 agent quantitative reports concisely in 2 sentences.`,
+        prompt: `Symbol: ${ctx.candidate.symbol} | Cell: ${ctx.candidate.cellKey} | Quant Verdict: ${verdict} | Operator Fixed Stake (LOCKED): $${lockedStakeUsd.toFixed(2)}\n${compactBrief}`,
         responseSchema: ARBITER_SYNTHESIS_SCHEMA,
         validate: (d): d is {
           consensusSummary: string;
@@ -897,7 +909,9 @@ export async function conveneSyndicateDebate(
     approveCount,
     vetoCount,
     hardVetoes,
-    recommendedStakeUsd: verdict === 'EXECUTE_NOTOUCH' ? ctx.candidate.kellyStakeUsd : 0,
+    // Strictly locked to operator-configured Fixed Stake; AI agents cannot alter or bypass it.
+    recommendedStakeUsd: verdict === 'EXECUTE_NOTOUCH' ? lockedStakeUsd : 0,
+    stakeLockedByOperator: true,
     llmSynthesis,
     votes,
   };

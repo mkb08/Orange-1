@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { sanitizeFixedStakeUsd } from './config.ts';
 import type { ReconMetrics, TickPoint } from './windowClockAndMatrix.ts';
 
 export interface StoredTradeRecord {
@@ -184,6 +185,12 @@ export class SyndicateDataCollector {
       CREATE TABLE IF NOT EXISTS learning_state (
         key TEXT PRIMARY KEY,
         json_payload TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS operator_config (
+        key TEXT PRIMARY KEY,
+        value_text TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
 
@@ -539,5 +546,35 @@ export class SyndicateDataCollector {
       totalCounterfactuals: cf.c,
       totalLessons: ls.c,
     };
+  }
+
+  /**
+   * Operator-only Fixed Stake persistence.
+   * Stored in a dedicated `operator_config` table isolated from CHIMERA
+   * `learning_state` so autonomous agents and self-learning loops can NEVER
+   * alter, override, or bypass the operator's fixed stake.
+   */
+  public getOperatorFixedStakeUsd(fallback = 10): number {
+    const row = this.db
+      .prepare(`SELECT value_text FROM operator_config WHERE key = 'fixed_stake_usd'`)
+      .get() as { value_text: string } | undefined;
+    if (!row) {
+      return sanitizeFixedStakeUsd(fallback, 10);
+    }
+    return sanitizeFixedStakeUsd(row.value_text, fallback);
+  }
+
+  public setOperatorFixedStakeUsd(stakeUsd: number): number {
+    const sanitized = sanitizeFixedStakeUsd(stakeUsd, 10);
+    this.db
+      .prepare(
+        `INSERT INTO operator_config (key, value_text, updated_at)
+         VALUES ('fixed_stake_usd', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_text = excluded.value_text,
+           updated_at = excluded.updated_at`,
+      )
+      .run(String(sanitized), Date.now());
+    return sanitized;
   }
 }
