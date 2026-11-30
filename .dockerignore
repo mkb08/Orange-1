@@ -1,0 +1,28 @@
+# Rebuilt inside the image
+node_modules
+dist
+build
+coverage
+
+# Never bake secrets or local databases into an image
+data
+.env
+.env.*
+!.env.example
+*.log
+
+# Git / CI / docs
+.git
+.github
+deploy
+
+# Vercel serverless entrypoint & config (the standalone server does not use them)
+api
+vercel.json
+
+# Tests run in CI, not inside the image
+**/*.test.ts
+
+# Misc
+.DS_Store
+metadata.json

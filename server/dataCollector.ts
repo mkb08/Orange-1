@@ -92,15 +92,26 @@ export interface HistoricalCellMatchStats {
   avgMaeDistance: number;
 }
 
+/**
+ * Default SQLite location. `DATA_DIR` lets a long-running host (e.g. a Cloud Run container with a
+ * mounted volume) point the ledger at persistent storage; otherwise Vercel uses /tmp and local/standalone
+ * servers use ./data.
+ */
+function resolveDefaultDbPath(): string {
+  const dataDir = process.env.DATA_DIR?.trim();
+  if (dataDir) {
+    return path.resolve(dataDir, 'notouch_syndicate.db');
+  }
+  return process.env.VERCEL
+    ? path.join(os.tmpdir(), 'notouch_syndicate.db')
+    : path.resolve(process.cwd(), 'data', 'notouch_syndicate.db');
+}
+
 export class SyndicateDataCollector {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
 
-  constructor(
-    dbPath: string = process.env.VERCEL
-      ? path.join(os.tmpdir(), 'notouch_syndicate.db')
-      : path.resolve(process.cwd(), 'data', 'notouch_syndicate.db'),
-  ) {
+  constructor(dbPath: string = resolveDefaultDbPath()) {
     let resolvedPath = dbPath;
     let db: DatabaseSync;
     try {
@@ -110,7 +121,12 @@ export class SyndicateDataCollector {
       db = new DatabaseSync(resolvedPath);
       db.exec('PRAGMA journal_mode = WAL;');
       db.exec('PRAGMA synchronous = NORMAL;');
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[dataCollector] Could not open SQLite database at ${resolvedPath} (${
+          err instanceof Error ? err.message : String(err)
+        }); falling back to in-memory storage — trade history will not persist.`,
+      );
       resolvedPath = ':memory:';
       db = new DatabaseSync(':memory:');
     }

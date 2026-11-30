@@ -1,0 +1,88 @@
+name: CI & Deploy to Cloud Run
+
+# CI (typecheck + tests + build) runs on every push and pull request.
+# Deploy runs after a green CI on pushes to `main`, or manually from any branch (Run workflow).
+# All project-specific values come from GitHub repository variables (see deploy/cloud-run.md).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  ci:
+    name: Typecheck, test, build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Server tests
+        run: node --test server/*.test.ts
+
+      - name: Frontend build
+        run: npx vite build
+
+  deploy:
+    name: Deploy to Cloud Run
+    needs: ci
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.CLOUD_RUN_SERVICE }}
+          region: ${{ vars.CLOUD_RUN_REGION }}
+          source: .
+          # Single always-on instance with CPU allocated between requests: the Deriv WebSocket and the
+          # War Room loop live in process memory, so the instance must never freeze or be duplicated.
+          flags: >-
+            --allow-unauthenticated
+            --port 8080
+            --min-instances 1
+            --max-instances 1
+            --no-cpu-throttling
+            --cpu 1
+            --memory 1Gi
+            --timeout 300
+            --service-account ${{ vars.CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT }}
+          env_vars: NODE_ENV=production,DATA_DIR=${{ vars.CLOUD_RUN_DATA_DIR }},APP_URL=${{ vars.APP_URL }},DERIV_APP_ID=${{ vars.DERIV_APP_ID }},DERIV_REDIRECT_URI=${{ vars.DERIV_REDIRECT_URI }},DERIV_LEDGER_LOOKBACK_HOURS=${{ vars.DERIV_LEDGER_LOOKBACK_HOURS }}
+          # e.g. "SESSION_SECRET=orange-notouch-session-secret:latest" (Secret Manager name[:version])
+          secrets: ${{ vars.CLOUD_RUN_SECRET_BINDINGS }}

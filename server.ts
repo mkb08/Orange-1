@@ -1903,6 +1903,25 @@ async function startServer(): Promise<void> {
   httpServer.listen(appConfig.port, '0.0.0.0', () => {
     console.log(`NOTOUCH Syndicate Phase 4 server listening on http://0.0.0.0:${appConfig.port}`);
   });
+
+  // Graceful shutdown for long-running hosts (Cloud Run / containers): on SIGTERM stop accepting new
+  // connections, let in-flight requests (e.g. a War Room step mid-settlement) finish, then exit within
+  // the host's grace period (Cloud Run: 10s) instead of being killed mid-request.
+  const shutdown = (signal: string): void => {
+    console.log(`Received ${signal}; draining in-flight requests before exit.`);
+    const forceExit = setTimeout(() => process.exit(1), 9_000);
+    forceExit.unref();
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    httpServer.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 const isDirectEntry =
