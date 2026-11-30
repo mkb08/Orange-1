@@ -1,0 +1,7 @@
+# SITE_ADDRESS comes from .env (Caddy reads {$ENV} placeholders).
+#   trading.example.com   -> Caddy obtains/renews a Let's Encrypt certificate and serves HTTPS + WebSockets
+#   http://203.0.113.10   -> plain HTTP on the IP (stopgap only)
+{$SITE_ADDRESS} {
+	encode zstd gzip
+	reverse_proxy app:8080
+}

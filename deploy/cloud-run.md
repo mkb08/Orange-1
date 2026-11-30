@@ -1,5 +1,10 @@
 # Running the NOTOUCH Syndicate on Google Cloud Run
 
+> **Looking for the free option?** An always‑on Cloud Run instance costs ≈ $70/month. The **free**
+> Google Cloud path is the Compute Engine **e2‑micro** Always‑Free VM — see
+> [`deploy/gce-free-vm.md`](./gce-free-vm.md). Use this guide only if you prefer Cloud Run and accept
+> the cost.
+
 This guide moves the system off Vercel onto **Cloud Run as a single always‑on container**, so the Deriv
 WebSocket session and the War Room loop stay alive instead of being frozen whenever the serverless
 instance idles (the cause of the repeated "logged out / system stopped" behaviour).

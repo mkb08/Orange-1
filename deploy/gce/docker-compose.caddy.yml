@@ -1,0 +1,28 @@
+# Public HTTPS entry point (used when the VM has an external IP and you point a domain at it).
+# Enabled by setting COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml in .env.
+#
+# SITE_ADDRESS=trading.example.com      -> automatic HTTPS via Let's Encrypt (ports 80 + 443 must be open)
+# SITE_ADDRESS=http://203.0.113.10      -> plain HTTP on the IP (stopgap only; see deploy/gce-free-vm.md)
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: orange-notouch-caddy
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates persist here so restarts never re-request them (Let's Encrypt rate limits).
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    depends_on:
+      - app
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

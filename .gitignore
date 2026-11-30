@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Runtime state written by the VM deployment (deploy/gce) — never commit
+deploy/gce/data/
+deploy/gce/caddy_data/
+deploy/gce/caddy_config/

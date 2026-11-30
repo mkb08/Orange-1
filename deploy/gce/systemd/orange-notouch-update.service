@@ -1,0 +1,10 @@
+[Unit]
+Description=Orange NOTOUCH — fetch GIT_BRANCH from GitHub, rebuild and restart when a new commit lands
+Requires=docker.service
+After=docker.service orange-notouch.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@APP_DIR@
+ExecStart=@APP_DIR@/update.sh
+TimeoutStartSec=3600

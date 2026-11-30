@@ -1,0 +1,21 @@
+# $0-infrastructure alternative for a VM created with --no-address (no external IP => no IP charge):
+# an outbound-only Cloudflare Tunnel publishes the app on a hostname in your Cloudflare-managed domain.
+# Enabled by setting COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml and
+# CLOUDFLARE_TUNNEL_TOKEN=... in .env. Create the tunnel in Cloudflare Zero Trust (free):
+#   Networks -> Tunnels -> Create tunnel -> copy the token -> Public hostname app.yourdomain.com -> Service http://app:8080
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: orange-notouch-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - app
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

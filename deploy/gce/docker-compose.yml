@@ -1,0 +1,43 @@
+# Orange NOTOUCH Syndicate — always-on deployment for the Always-Free e2-micro VM.
+#
+# `app` is the single long-lived Node process (Dockerfile at the repo root). It is reachable only on the
+# private compose network; the public entry point is layered on via COMPOSE_FILE in .env:
+#   docker-compose.caddy.yml   — Caddy: automatic HTTPS (Let's Encrypt) for SITE_ADDRESS, WebSockets proxied
+#   docker-compose.tunnel.yml  — cloudflared: outbound-only Cloudflare Tunnel (VM without external IP)
+#
+# Commands are normally run through update.sh / systemd; manual: docker compose up -d --build
+
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: orange-notouch-syndicate:local
+    container_name: orange-notouch-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      # SQLite ledger lives on the VM disk via the bind mount below (survives image rebuilds).
+      DATA_DIR: /app/data
+      DERIV_APP_ID: ${DERIV_APP_ID:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      APP_URL: ${APP_URL:-}
+      DERIV_REDIRECT_URI: ${DERIV_REDIRECT_URI:-}
+      DERIV_WS_URL: ${DERIV_WS_URL:-wss://ws.derivws.com/websockets/v3}
+      DERIV_LEDGER_LOOKBACK_HOURS: ${DERIV_LEDGER_LOOKBACK_HOURS:-24}
+      GEMINI_API_KEYS: ${GEMINI_API_KEYS:-}
+      GROQ_API_KEYS: ${GROQ_API_KEYS:-}
+      NVIDIA_NIM_API_KEYS: ${NVIDIA_NIM_API_KEYS:-}
+    volumes:
+      - ./data:/app/data
+    expose:
+      - "8080"
+    # The server drains in-flight requests for up to 9 s on SIGTERM; give it room before SIGKILL.
+    stop_grace_period: 15s
+    # Keep logs bounded on the 30 GB free disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

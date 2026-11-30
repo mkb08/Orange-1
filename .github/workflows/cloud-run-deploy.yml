@@ -1,7 +1,9 @@
 name: CI & Deploy to Cloud Run
 
 # CI (typecheck + tests + build) runs on every push and pull request.
-# Deploy runs after a green CI on pushes to `main`, or manually from any branch (Run workflow).
+# The Cloud Run deploy is MANUAL ONLY (Run workflow -> deploy_target = cloud-run): Cloud Run is the
+# always-on paid option (~$70/month). The free hosting path is the Compute Engine e2-micro VM, which
+# deploys itself by tracking a Git branch — see deploy/gce-free-vm.md.
 # All project-specific values come from GitHub repository variables (see deploy/cloud-run.md).
 
 on:
@@ -10,6 +12,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: 'Where to deploy after CI passes'
+        required: false
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - cloud-run
 
 permissions:
   contents: read
@@ -42,10 +53,10 @@ jobs:
       - name: Frontend build
         run: npx vite build
 
-  deploy:
-    name: Deploy to Cloud Run
+  deploy-cloudrun:
+    name: Deploy to Cloud Run (manual)
     needs: ci
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_target == 'cloud-run'
     runs-on: ubuntu-latest
     permissions:
       contents: read
