@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getRealtimeWsBase, sameOriginWsBase } from '../utils/realtimeUrl';
 import { FastForward, Lock, Pause, Play, ShieldAlert, SkipForward, TrendingUp } from 'lucide-react';
 import { WarRoomHeatmap, type HeatmapCellItem } from './WarRoomHeatmap';
 
@@ -153,6 +154,10 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [wsSupported, setWsSupported] = useState(true);
+  // War Room WebSocket base reported by the backend (`/api/health`, see utils/realtimeUrl.ts). Behind the
+  // Vercel -> Render proxy the page origin cannot serve WebSockets, so the feed is opened on the Render
+  // host directly; null = same origin as the page (local dev / single host); undefined = not resolved yet.
+  const [realtimeUrl, setRealtimeUrl] = useState<string | null | undefined>(undefined);
 
   const wsRef = useRef<WebSocket | null>(null);
   const steppingRef = useRef(false);
@@ -256,6 +261,22 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
 
   useEffect(() => {
     void loadState();
+  }, [loadState]);
+
+  // Resolve where the real-time feed lives before opening the socket (one /api/health request;
+  // a failed socket falls back to the HTTP step loop below exactly as before).
+  useEffect(() => {
+    let cancelled = false;
+    void getRealtimeWsBase().then((base) => {
+      if (!cancelled) setRealtimeUrl(base);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (realtimeUrl === undefined) return;
 
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -263,8 +284,8 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
 
     const connectWs = () => {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?channel=warroom`);
+      const wsUrl = `${realtimeUrl ?? sameOriginWsBase()}/ws?channel=warroom`;
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
       let opened = false;
 
@@ -321,7 +342,7 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
         wsRef.current = null;
       }
     };
-  }, [loadState]);
+  }, [realtimeUrl]);
 
   // Serverless HTTP step loop fallback when inbound /ws is unavailable (e.g. Vercel)
   useEffect(() => {

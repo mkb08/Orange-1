@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getRealtimeWsBase } from './utils/realtimeUrl';
 import { TopNav, type WorkspaceTab } from './components/TopNav';
 import { OAuthWorkspace } from './components/OAuthWorkspace';
 import { NotouchScannerPanel } from './components/NotouchScannerPanel';
@@ -323,74 +324,91 @@ export default function App() {
     }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws?sessionId=${encodeURIComponent(sessionId)}`);
-    wsRef.current = ws;
+    let ws: WebSocket | null = null;
     let opened = false;
     let pollTimer: number | null = null;
+    let disposed = false;
 
-    ws.onopen = () => {
-      opened = true;
-    };
+    // The UI may be served from a different origin than the API (Vercel -> Render): /api/health tells us
+    // where WebSockets are accepted, otherwise the page origin is used (single-host deployments).
+    const open = (base: string | null) => {
+      if (disposed) return;
+      const socketBase = base ?? `${proto}//${window.location.host}`;
+      ws = new WebSocket(`${socketBase}/ws?sessionId=${encodeURIComponent(sessionId)}`);
+      wsRef.current = ws;
+      const socket = ws;
 
-    ws.onclose = () => {
-      // On serverless hosts (e.g. Vercel) where /ws upgrades aren't supported, poll /api/deriv/status periodically
-      if (!opened && pollTimer === null && !bridgeRef.current) {
-        pollTimer = window.setInterval(() => {
-          if (!bridgeRef.current) {
-            void fetchSessionSnapshot(sessionId);
-          }
-        }, 5_000);
-      }
-    };
+      socket.onopen = () => {
+        opened = true;
+      };
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.event === 'snapshot') {
-          if (msg.data?.status && !bridgeRef.current) setDerivStatus(msg.data.status);
-          if (Array.isArray(msg.data?.openContracts) && !bridgeRef.current) setOpenContracts(msg.data.openContracts);
-          if (Array.isArray(msg.data?.recentTransactions) && !bridgeRef.current)
-            setRecentTransactions(msg.data.recentTransactions);
-        } else if (msg.event === 'deriv:account_switched' && msg.data && !bridgeRef.current) {
-          setDerivStatus(msg.data);
-        } else if (msg.event === 'deriv:balance' && msg.data) {
-          setDerivStatus((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  activeBalance:
-                    typeof msg.data.balance === 'number' ? msg.data.balance : prev.activeBalance,
-                  activeCurrency: msg.data.currency || prev.activeCurrency,
-                }
-              : prev,
-          );
-        } else if (msg.event === 'deriv:latency' && msg.data) {
-          setDerivStatus((prev) =>
-            prev ? { ...prev, latencyMs: msg.data.latencyMs } : prev,
-          );
-        } else if (msg.event === 'deriv:transaction' && msg.data) {
-          setRecentTransactions((prev) => [
-            msg.data,
-            ...prev.filter((t) => t.transactionId !== msg.data.transactionId),
-          ].slice(0, 100));
-        } else if (msg.event === 'deriv:open_contract' && msg.data) {
-          setOpenContracts((prev) => {
-            const idx = prev.findIndex((c) => c.contractId === msg.data.contractId);
-            if (idx === -1) return [msg.data, ...prev];
-            const copy = [...prev];
-            copy[idx] = msg.data;
-            return copy;
-          });
+      socket.onclose = () => {
+        // On serverless hosts (e.g. Vercel) where /ws upgrades aren't supported, poll /api/deriv/status periodically
+        if (!opened && pollTimer === null && !bridgeRef.current) {
+          pollTimer = window.setInterval(() => {
+            if (!bridgeRef.current) {
+              void fetchSessionSnapshot(sessionId);
+            }
+          }, 5_000);
         }
-      } catch {
-        // Ignore malformed WS frames
-      }
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.event === 'snapshot') {
+            if (msg.data?.status && !bridgeRef.current) setDerivStatus(msg.data.status);
+            if (Array.isArray(msg.data?.openContracts) && !bridgeRef.current) setOpenContracts(msg.data.openContracts);
+            if (Array.isArray(msg.data?.recentTransactions) && !bridgeRef.current)
+              setRecentTransactions(msg.data.recentTransactions);
+          } else if (msg.event === 'deriv:account_switched' && msg.data && !bridgeRef.current) {
+            setDerivStatus(msg.data);
+          } else if (msg.event === 'deriv:balance' && msg.data) {
+            setDerivStatus((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    activeBalance:
+                      typeof msg.data.balance === 'number' ? msg.data.balance : prev.activeBalance,
+                    activeCurrency: msg.data.currency || prev.activeCurrency,
+                  }
+                : prev,
+            );
+          } else if (msg.event === 'deriv:latency' && msg.data) {
+            setDerivStatus((prev) =>
+              prev ? { ...prev, latencyMs: msg.data.latencyMs } : prev,
+            );
+          } else if (msg.event === 'deriv:transaction' && msg.data) {
+            setRecentTransactions((prev) => [
+              msg.data,
+              ...prev.filter((t) => t.transactionId !== msg.data.transactionId),
+            ].slice(0, 100));
+          } else if (msg.event === 'deriv:open_contract' && msg.data) {
+            setOpenContracts((prev) => {
+              const idx = prev.findIndex((c) => c.contractId === msg.data.contractId);
+              if (idx === -1) return [msg.data, ...prev];
+              const copy = [...prev];
+              copy[idx] = msg.data;
+              return copy;
+            });
+          }
+        } catch {
+          // Ignore malformed WS frames
+        }
+      };
     };
+
+    void getRealtimeWsBase().then((base) => {
+      if (!disposed) open(base);
+    });
 
     return () => {
+      disposed = true;
       if (pollTimer !== null) window.clearInterval(pollTimer);
-      ws.close();
-      if (wsRef.current === ws) wsRef.current = null;
+      if (ws) {
+        ws.close();
+        if (wsRef.current === ws) wsRef.current = null;
+      }
     };
   }, [sessionId, fetchSessionSnapshot]);
 
