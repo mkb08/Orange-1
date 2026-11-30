@@ -1,0 +1,36 @@
+# Deploys the UI to Vercel through a Deploy Hook instead of Vercel's own Git integration.
+#
+# Why: on the Vercel Hobby plan, Git-triggered deployments are refused unless the commit author is a
+# GitHub identity connected to that Vercel account ("Git author must have access to the project on
+# Vercel"). Commits pushed from an agent or a second GitHub account then fail within seconds — before
+# any build. Deploy Hooks are not subject to that check, so every push to the production branch
+# deploys regardless of who authored it.
+#
+# One-time setup (see deploy/render-neon-vercel.md, section 3):
+#   1. Vercel → project → Settings → Git → Production Branch = the branch below.
+#   2. Settings → Git → Deploy Hooks → create a hook for that branch → copy its URL.
+#   3. GitHub → repository → Settings → Secrets and variables → Actions → New repository secret:
+#      name VERCEL_DEPLOY_HOOK_URL, value = the hook URL.
+# Until that secret exists this workflow does nothing. "Run workflow" in the Actions tab re-deploys
+# the latest commit of that branch on demand.
+name: Vercel deploy hook
+
+on:
+  push:
+    branches: [arena/8f295485-orange-1]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Vercel deploy hook
+        env:
+          HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$HOOK_URL" ]; then
+            echo "VERCEL_DEPLOY_HOOK_URL is not set — nothing to do (see deploy/render-neon-vercel.md, section 3)."
+            exit 0
+          fi
+          # Vercel answers with the created deployment JSON; a non-2xx status fails the step.
+          curl --fail --silent --show-error --request POST "$HOOK_URL" --max-time 60

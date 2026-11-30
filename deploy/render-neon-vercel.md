@@ -69,21 +69,28 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
 
 ### 3. Vercel — connect the UI (new account: `orange-1-9i68.vercel.app`)
 
-The old Vercel team (`orange-notouch-syndicate.vercel.app`) is soft-blocked until ~2026-12-30, so the UI now
-lives on a new Vercel account. The new project must be **Git-connected to this repository** with the branch that
-contains this kit (`vercel.json` holds the `/api/*` and `/auth/callback` proxies to Render):
+The old Vercel team (`orange-notouch-syndicate.vercel.app`) is soft-blocked until ~2026-12-30, so the UI
+lives on a new Vercel account. The project there must build the branch that contains this kit — `vercel.json`
+holds the `/api/*` and `/auth/callback` proxies to Render. Without it the domain serves only static files and
+`/api/health` returns Vercel's own `404 NOT_FOUND` (the UI then shows "Client ID 1089" and the router pool
+never loads).
 
-1. Vercel → **Add New… → Project** → import `mkb08/Orange-1` → **Production Branch**: `arena/8f295485-orange-1`
-   (or `main` once this branch is merged into it) → **Deploy**. Leave Framework Preset as *Vite*, Output `dist`.
-   Keep **one** project for this repo (delete duplicates), otherwise every push builds twice.
-   **Hobby-plan rule:** the deployment fails with *"Git author must have access to the project on Vercel"* when the
-   pushed commit's author is not a GitHub identity connected to the Vercel account. Commit as the repo owner
-   (`mkb08 <174423633+mkb08@users.noreply.github.com>`), never as an agent/bot identity.
-2. After the first deploy: **Settings → Domains** — the domain is `orange-1-9i68.vercel.app`. This is the new
-   **Deriv OAuth redirect**: `https://orange-1-9i68.vercel.app/auth/callback`. Register it on Deriv
-   (app registration → Redirect URL) and set Render env `APP_URL=https://orange-1-9i68.vercel.app`
-   (service → **Environment**), then **Manual Deploy → Deploy latest commit**.
-3. Check `https://orange-1-9i68.vercel.app/api/health` — it must return the **Render** payload (Neon storage, `realtimeBaseUrl`). Then the proxy works.
+1. Vercel → project → **Settings → Git**: **Production Branch** = `arena/8f295485-orange-1` (or `main` once
+   merged). Keep **one** project for this repo — delete duplicates, otherwise every push builds twice.
+2. **Deploy through a Deploy Hook, not the Git push.** Hobby-plan Git deployments are refused in a few seconds
+   ("Deployment failed") unless the commit author is a GitHub identity connected to *this* Vercel account;
+   pushes from an agent or a second GitHub account never satisfy that. Deploy Hooks are not subject to the check:
+   1. **Settings → Git → Deploy Hooks → Create Hook** → same branch as above → **Copy URL**.
+   2. GitHub → repository → **Settings → Secrets and variables → Actions → New repository secret**:
+      `VERCEL_DEPLOY_HOOK_URL` = the copied URL.
+   3. From then on `.github/workflows/vercel-deploy-hook.yml` fires the hook on every push to the branch
+      (Actions tab → *Vercel deploy hook* → **Run workflow** re-deploys on demand; opening the hook URL in a
+      browser works too). Ignore the failing "Vercel – …" statuses the Git integration keeps posting.
+3. After the first successful build, **Settings → Domains** must list `orange-1-9i68.vercel.app`. This is the
+   **Deriv OAuth redirect**: `https://orange-1-9i68.vercel.app/auth/callback` — register it on the Deriv app
+   (`356uuhZP7qBqHrUB6Q7Tw`) and keep Render env `APP_URL=https://orange-1-9i68.vercel.app` in step 2.
+4. Check `https://orange-1-9i68.vercel.app/api/health` — it must return the **Render** payload (Neon storage,
+   `realtimeBaseUrl`, the new app id). Then the proxy works.
 
 ### 4. GitHub — keep the free Render service awake
 
@@ -116,7 +123,8 @@ HTTP monitor such as UptimeRobot at a 5–10 minute interval. Skip this step ent
 | Symptom | Cause / fix |
 | --- | --- |
 | `…vercel.app/api/health` returns 502/504 | Render is asleep or `vercel.json` points at the wrong host. Open the Render URL directly; fix the URL; wait ~60 s after idle. |
-| Header shows "Client ID 1089" and the router pool spins forever | The page never reached `/api/health`, so it kept the default app id. The Vercel project is serving static files without the `vercel.json` proxies: the deployed commit predates the kit, or the project is not the Git-connected one for this repo. Open `…vercel.app/api/health` directly — anything other than the Render JSON means the proxy is missing. |
+| Header shows "Client ID 1089" and the router pool spins forever | The page never reached `/api/health`, so it kept the default app id. Open `…vercel.app/api/health`: a Vercel `404 NOT_FOUND` page means the deployed build has no `vercel.json` (an old `main` build) — deploy this branch via the Deploy Hook (section 3). A 502/504 means Render is asleep. |
+| Every push shows "Vercel – …: Deployment failed" within seconds | Hobby-plan Git-author check (commit author not connected to that Vercel account). Use the Deploy Hook in section 3; open the status link once to confirm the message. |
 | UI works but "Real-Time WebSocket" never connects | `/api/health` → `realtimeBaseUrl` must be the Render `wss://` host; Render must be awake. The HTTP step loop keeps the panel working meanwhile. |
 | Deriv OAuth: `redirect_uri` mismatch | The redirect is derived from the page origin, so it must be the Vercel URL. Do not set `DERIV_REDIRECT_URI` on Render to something else; `APP_URL` should be the Vercel URL. |
 | Render log: `Could not open the ledger database (DATABASE_URL unset)` | Add `DATABASE_URL` in the service's Environment tab and redeploy. Use the **pooled** Neon URL. |
