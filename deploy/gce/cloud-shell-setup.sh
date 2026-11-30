@@ -4,14 +4,17 @@
 # Run it in Google Cloud Shell (https://shell.cloud.google.com), logged in with your Google account:
 #
 #   curl -fsSL https://raw.githubusercontent.com/mkb08/Orange-1/refs/heads/<branch>/deploy/gce/cloud-shell-setup.sh \
-#     | bash -s -- --domain trading.example.com --deriv-app-id 12345
+#     | bash -s -- --domain auto --deriv-app-id 12345
+#
+# --domain auto = free hostname (<vm-ip>.sslip.io, no domain purchase; the VM IP is pinned so it stays stable).
 #
 # It creates (only what is missing): project -> billing link -> Compute API -> firewall (web open, SSH via
 # IAP only) -> IAP permission for you -> $1 budget alert -> e2-micro VM (30 GB standard disk) -> clones the
 # repo onto the VM -> bootstrap (Docker, swap, systemd) -> writes .env -> starts the stack.
 #
 # Options:
-#   --domain NAME          your domain (A record must point at the VM IP). Omit for plain-HTTP-on-IP test mode.
+#   --domain NAME          your domain (A record must point at the VM IP), or 'auto' = free <ip>.sslip.io.
+#                          Omit for plain-HTTP-on-IP test mode.
 #   --deriv-app-id ID      your registered Deriv application ID (1089 = Deriv's public sandbox ID).
 #   --project-id ID        reuse an existing project instead of creating one
 #   --zone ZONE            default us-west1-b (must be in us-west1 / us-central1 / us-east1 to stay free)
@@ -47,7 +50,8 @@ while [[ $# -gt 0 ]]; do
     -h|--help)        cat <<'USAGE'
 Usage: cloud-shell-setup.sh [options]
 
-  --domain NAME        your domain (A record -> VM IP). Omit for plain-HTTP-on-IP test mode.
+  --domain NAME        your domain (A record -> VM IP), or 'auto' for a free <ip>.sslip.io hostname.
+                       Omit for plain-HTTP-on-IP test mode.
   --deriv-app-id ID    your registered Deriv application ID (default 1089 = Deriv sandbox)
   --project-id ID      reuse an existing project instead of creating one
   --zone ZONE          default us-west1-b (us-west1 / us-central1 / us-east1 stay free)
@@ -148,11 +152,30 @@ EXTERNAL_IP="$(gcloud compute instances describe "$VM_NAME" --zone="$ZONE" --for
 info "External IP: $EXTERNAL_IP"
 
 # ---------------------------------------------------------------- 6. public URL
+FREE_HOSTNAME=false
+if [[ "$DOMAIN" == "auto" ]]; then
+  # sslip.io resolves <ip>.sslip.io to <ip>: a free, registration-free hostname Caddy can certify.
+  DOMAIN="${EXTERNAL_IP}.sslip.io"
+  FREE_HOSTNAME=true
+fi
 if [[ -n "$DOMAIN" ]]; then
   PUBLIC_URL="https://$DOMAIN"; SITE_ADDRESS="$DOMAIN"
 else
   PUBLIC_URL="http://$EXTERNAL_IP"; SITE_ADDRESS="http://$EXTERNAL_IP"
-  warn "No --domain given: serving plain HTTP on the IP (test mode). Deriv OAuth needs HTTPS — sign in by pasting a Deriv API token instead, and add a domain later."
+  warn "No --domain given: serving plain HTTP on the IP (test mode). Deriv OAuth needs HTTPS — sign in by pasting a Deriv API token instead, and add a domain later (--domain auto gives a free sslip.io hostname)."
+fi
+if $FREE_HOSTNAME; then
+  log "Free hostname: $DOMAIN (sslip.io resolves it to the VM IP; nothing to buy or configure)"
+  info "Caveats: depends on the public sslip.io DNS service; Let's Encrypt limits are shared across all sslip.io"
+  info "users (raised to ~100k/week + renewal exemptions). If Caddy logs 'rateLimited', re-run with --domain ${EXTERNAL_IP}.nip.io"
+  # Pin the IP so the hostname never changes (same price as the ephemeral IP while attached to the VM).
+  ADDRESS_NAME="orange-notouch-ip"; REGION="${ZONE%-*}"
+  if gcloud compute addresses describe "$ADDRESS_NAME" --region="$REGION" >/dev/null 2>&1; then
+    info "Static address $ADDRESS_NAME already reserved in $REGION"
+  else
+    log "Pinning $EXTERNAL_IP as static address '$ADDRESS_NAME' (keeps the free hostname stable)"
+    run gcloud compute addresses create "$ADDRESS_NAME" --region="$REGION" --addresses="$EXTERNAL_IP"
+  fi
 fi
 [[ "$DERIV_APP_ID" != "1089" ]] || warn "Using DERIV_APP_ID=1089 (Deriv's public sandbox ID). OAuth with your own redirect needs your registered application ID: pass --deriv-app-id."
 
@@ -208,16 +231,23 @@ vm "sudo systemctl enable orange-notouch.service orange-notouch-update.timer >/d
 vm "sudo systemctl restart orange-notouch.service"
 
 # ---------------------------------------------------------------- 11. summary
+if $FREE_HOSTNAME; then
+  DNS_LINE="nothing to do — $DOMAIN resolves to the VM automatically (sslip.io)"
+elif [[ -n "$DOMAIN" ]]; then
+  DNS_LINE="add an A record  $DOMAIN -> $EXTERNAL_IP  (if not done yet)"
+else
+  DNS_LINE="none (plain HTTP on the IP; run again with --domain auto or --domain yourdomain.com for HTTPS)"
+fi
 cat <<EOF
 
 $(printf '\033[1;32m')Done. The application is being built/started on the VM.$(printf '\033[0m')
 
   Site        $PUBLIC_URL
-  VM IP       $EXTERNAL_IP      (DNS A record for your domain must point here)
+  VM IP       $EXTERNAL_IP
   Project     $PROJECT_ID       Zone $ZONE       Branch $BRANCH
 
 Next:
-  1. DNS (only if you passed --domain): add an A record  $DOMAIN -> $EXTERNAL_IP
+  1. DNS: $DNS_LINE
   2. Deriv: add  $PUBLIC_URL/auth/callback  to your application's Redirect URLs at https://api.deriv.com
   3. Follow the first build (until you see 'Build finished' / 'Ensuring containers are up'):
        gcloud compute ssh $VM_NAME --zone=$ZONE --tunnel-through-iap --quiet --command="sudo journalctl -u orange-notouch -n 30 --no-pager"

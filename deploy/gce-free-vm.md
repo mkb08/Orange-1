@@ -18,7 +18,7 @@ branch, rebuilds the Docker image on the VM when a new commit lands, and restart
 | Boot disk: **30 GB standard** persistent disk | **$0** | Must be `pd-standard` (not balanced/SSD) and ≤ 30 GB; 31 GB bills the *whole* disk. |
 | Egress: 1 GB / month from North America to anywhere (incl. Kenya) | **$0** | This app uses far less; beyond that ≈ $0.12/GB (cents). |
 | **Public IPv4 address** | **≈ $3.65 / month** | Since 2024 Google charges $0.005/h for an external IPv4 in use; the free tier includes only 1 hour/month. **This is the only recurring cost.** |
-| Domain name for HTTPS + Deriv OAuth | ≈ $1–10 / **year** | Any registrar. Needed in both options below. |
+| Domain name for HTTPS + Deriv OAuth | **$0** with the free `sslip.io` hostname (`--domain auto`), or ≈ $1–10 / **year** for your own | sslip.io maps `<vm-ip>.sslip.io` to the VM; Caddy still gets a real Let's Encrypt certificate. Your own domain is the more "proper" long‑term choice. |
 | Billing account + card | required | Nothing is charged unless you exceed the above. Set the **budget alert** in step 2.3. |
 
 Two ways to run it:
@@ -29,9 +29,9 @@ Two ways to run it:
   Tunnel** (outbound-only) publishing the app on your domain. No IPv4 charge. SSH only through the
   browser's IAP button. Slightly more setup (section 9).
 
-> Without a domain you can still try the system over plain HTTP on the IP (stopgap, section 5.4), but
-> Deriv OAuth needs an HTTPS redirect — use the **"Paste Deriv Personal Access Token"** sign-in instead.
-> Plain HTTP means the token travels unencrypted, so treat this as a test only.
+> **No domain at all?** Use the free hostname: `--domain auto` → `https://<vm-ip>.sslip.io` (section 5.4).
+> It needs no purchase, no DNS work and supports Deriv OAuth over real HTTPS. The plain‑HTTP‑on‑IP
+> stopgap (also in 5.4) remains for quick tests and uses the **"Paste Deriv Personal Access Token"** sign‑in.
 
 ---
 
@@ -43,8 +43,11 @@ step), then paste:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mkb08/Orange-1/refs/heads/arena/8f295485-orange-1/deploy/gce/cloud-shell-setup.sh \
-  | bash -s -- --domain trading.example.com --deriv-app-id YOUR_DERIV_APP_ID
+  | bash -s -- --domain auto --deriv-app-id YOUR_DERIV_APP_ID
 ```
+
+(`--domain auto` = free `https://<vm-ip>.sslip.io` hostname; use `--domain trading.example.com` instead if
+you own a domain.)
 
 `deploy/gce/cloud-shell-setup.sh` then does sections 1–6 below by itself: creates the project (if no
 `--project-id`), links billing, enables the API, creates the firewall rules, grants you IAP SSH, adds
@@ -206,11 +209,28 @@ in the background.
 * CI on GitHub (`.github/workflows/cloud-run-deploy.yml`) still runs typecheck/tests on every push, so a
   broken commit is caught before (or while) the VM tries it.
 
-### 5.4 Stopgap without a domain (testing only)
+### 5.4 No domain? Use the free `sslip.io` hostname
 
-Set `SITE_ADDRESS=http://<external-ip>`, `COMPOSE_FILE=docker-compose.yml:docker-compose.caddy.yml`,
-run `update.sh --force`, open `http://<external-ip>` and sign in by pasting a Deriv **API token** (the
-"Paste Deriv Personal Access Token" field + its App ID). Switch to the domain setup for real trading.
+`sslip.io` is a public wildcard‑DNS service: any name like `34.123.45.67.sslip.io` resolves to
+`34.123.45.67`. That gives the VM a real hostname for which Caddy obtains a normal Let's Encrypt
+certificate, so **Deriv OAuth works over HTTPS with nothing to buy or configure**. The setup script's
+`--domain auto` mode does this and also **pins the VM's IP as a static address** (`orange-notouch-ip`,
+same price as the ephemeral IP while attached) so the hostname never changes.
+
+```
+--domain auto            ->  SITE_ADDRESS=34.123.45.67.sslip.io, https, Deriv redirect  https://34.123.45.67.sslip.io/auth/callback
+```
+
+Trade‑offs: you depend on a third‑party DNS service (running since 2017), and Let's Encrypt's rate limit
+is shared by *all* `sslip.io` users (raised to ~100k certificates/week after a 2026 exhaustion, and
+renewals are exempt — in practice issuance works). If the Caddy log ever shows `rateLimited`, re‑run the
+script with `--domain <vm-ip>.nip.io` (the equivalent alternative) or buy a domain. If you delete the VM,
+also delete the static address (`gcloud compute addresses delete orange-notouch-ip --region=<region>`) —
+an *unused* static IP costs $0.01/h.
+
+**Plain‑HTTP stopgap (quick test only):** omit `--domain` entirely → `http://<external-ip>`, and sign
+in by pasting a Deriv **API token** (the "Paste Deriv Personal Access Token" field + its App ID). The
+token travels unencrypted, so switch to one of the HTTPS options above for real trading.
 
 ---
 
