@@ -37,8 +37,11 @@ services:
       # value here AND in the Render dashboard (Environment), then redeploys keep the same redirect.
       - key: APP_URL
         value: https://orange-1-9i68.vercel.app
+      # Deriv application ID (public identifier — it is embedded in every WebSocket/OAuth URL the browser
+      # makes, so it is not a secret). The redirect URL registered for this app on Deriv must be
+      # https://orange-1-9i68.vercel.app/auth/callback (= APP_URL + /auth/callback).
       - key: DERIV_APP_ID
-        sync: false
+        value: "356uuhZP7qBqHrUB6Q7Tw"
       - key: SESSION_SECRET
         generateValue: true
       # LLM providers for the 20-agent debate (optional: the council runs without them).

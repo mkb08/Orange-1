@@ -50,10 +50,14 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
    | Variable | Value |
    | --- | --- |
    | `DATABASE_URL` | the Neon **pooled** URL from step 1 |
-   | `DERIV_APP_ID` | `356mjf4UaNxdoqMSlxm3D` |
+   | `DERIV_APP_ID` | pre-filled from `render.yaml` (`356uuhZP7qBqHrUB6Q7Tw`); its registered Deriv redirect must be `https://orange-1-9i68.vercel.app/auth/callback` |
    | `GEMINI_API_KEYS` / `GROQ_API_KEYS` / `NVIDIA_NIM_API_KEYS` | optional — the council runs without LLMs; paste what you had on Vercel |
 
-   (`SESSION_SECRET` is generated; `APP_URL`, cadence and retention values are pre-filled from `render.yaml`.)
+   (`SESSION_SECRET` is generated; `APP_URL`, `DERIV_APP_ID`, cadence and retention values are pre-filled from `render.yaml`.)
+
+   > **Already deployed before a value changed?** Render keeps the env values it stored at first deploy; editing
+> `render.yaml` does not update them. Change the variable in the service's **Environment** tab (or **Manual sync**
+> the Blueprint), which redeploys the service with the new value. Check `/api/health` → `appId` / `redirectUri`.
 3. Wait for the first build (Docker, 5–10 min). When the service is **Live**, open `https://<service>.onrender.com/api/health`.
    Expect `"ok":true` and `"ledger":{"storage":"postgres://…neon.tech/neondb",…}` (credential-free) — that proves Render ↔ Neon works.
 4. Note the public URL, e.g. `https://orange-notouch-syndicate.onrender.com`. If it is **not** that exact host, edit the three `destination` lines in `vercel.json` and commit.
@@ -71,6 +75,10 @@ contains this kit (`vercel.json` holds the `/api/*` and `/auth/callback` proxies
 
 1. Vercel → **Add New… → Project** → import `mkb08/Orange-1` → **Production Branch**: `arena/8f295485-orange-1`
    (or `main` once this branch is merged into it) → **Deploy**. Leave Framework Preset as *Vite*, Output `dist`.
+   Keep **one** project for this repo (delete duplicates), otherwise every push builds twice.
+   **Hobby-plan rule:** the deployment fails with *"Git author must have access to the project on Vercel"* when the
+   pushed commit's author is not a GitHub identity connected to the Vercel account. Commit as the repo owner
+   (`mkb08 <174423633+mkb08@users.noreply.github.com>`), never as an agent/bot identity.
 2. After the first deploy: **Settings → Domains** — the domain is `orange-1-9i68.vercel.app`. This is the new
    **Deriv OAuth redirect**: `https://orange-1-9i68.vercel.app/auth/callback`. Register it on Deriv
    (app registration → Redirect URL) and set Render env `APP_URL=https://orange-1-9i68.vercel.app`
