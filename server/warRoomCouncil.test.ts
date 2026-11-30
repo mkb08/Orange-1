@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createExpressApp } from '../server.ts';
-import { SyndicateDataCollector } from './dataCollector.ts';
+import { makeTestCollector } from './testUtils.ts';
 import { DerivOAuthAndWsClient } from './derivOauthAndWs.ts';
 import { ChimeraSelfLearningEngine } from './selfLearningEngine.ts';
 import { buildMatrixHeatmapCells, WarRoomCouncilOrchestrator } from './warRoomCouncil.ts';
@@ -14,8 +14,8 @@ import {
   type TickPoint,
 } from './windowClockAndMatrix.ts';
 
-test('WarRoomCouncil holds during Min 0-2 Recon, enters in Last-3-Min, and completes CHIMERA-NT autopsy at window close', async () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('WarRoomCouncil holds during Min 0-2 Recon, enters in Last-3-Min, and completes CHIMERA-NT autopsy at window close', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
 
@@ -39,8 +39,8 @@ test('WarRoomCouncil holds during Min 0-2 Recon, enters in Last-3-Min, and compl
   assert.ok(postSnap.heatmapCells.length > 0, 'Should populate Config Matrix Heatmap cells');
 });
 
-test('Agent 16 active guardian loop executes emergency rescue on sudden spike toward UPPER barrier', async () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Agent 16 active guardian loop executes emergency rescue on sudden spike toward UPPER barrier', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
 
@@ -66,8 +66,8 @@ test('Agent 16 active guardian loop executes emergency rescue on sudden spike to
   assert.ok(afterShock.earlyRescueSaves >= 1);
 });
 
-test('buildMatrixHeatmapCells deduplicates into crisp directional/offset/duration grid', () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('buildMatrixHeatmapCells deduplicates into crisp directional/offset/duration grid', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const windowId = 1_700_000_400;
   const ticks: TickPoint[] = [];
@@ -87,7 +87,7 @@ test('buildMatrixHeatmapCells deduplicates into crisp directional/offset/duratio
   assert.ok(cells.some((c) => c.direction === 'LOWER'));
 });
 
-test('WarRoomCouncil executes LIVE_DERIV NOTOUCH order cleanly against strict Deriv Options API v1 server', async () => {
+test('WarRoomCouncil executes LIVE_DERIV NOTOUCH order cleanly against strict Deriv Options API v1 server', async (t) => {
   const proposalPayloads: Array<Record<string, unknown>> = [];
   const buyPayloads: Array<Record<string, unknown>> = [];
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -209,7 +209,7 @@ test('WarRoomCouncil executes LIVE_DERIV NOTOUCH order cleanly against strict De
     });
   });
 
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const derivClient = new DerivOAuthAndWsClient({
@@ -252,8 +252,8 @@ test('WarRoomCouncil executes LIVE_DERIV NOTOUCH order cleanly against strict De
   }
 });
 
-test('Operator Fixed Stake Lock enforces exact stake across matrix, 20-agent debate, and PAPER_SANDBOX even if AI/Kelly output is tampered', async () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Operator Fixed Stake Lock enforces exact stake across matrix, 20-agent debate, and PAPER_SANDBOX even if AI/Kelly output is tampered', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
 
@@ -317,7 +317,7 @@ test('Operator Fixed Stake Lock enforces exact stake across matrix, 20-agent deb
   );
 });
 
-test('Operator Fixed Stake Lock enforces exact stake on LIVE_DERIV and aborts if broker ask_price exceeds locked stake', async () => {
+test('Operator Fixed Stake Lock enforces exact stake on LIVE_DERIV and aborts if broker ask_price exceeds locked stake', async (t) => {
   const proposalPayloads: Array<Record<string, unknown>> = [];
   const buyPayloads: Array<Record<string, unknown>> = [];
   let inflateAskPrice = false;
@@ -419,7 +419,7 @@ test('Operator Fixed Stake Lock enforces exact stake on LIVE_DERIV and aborts if
     });
   });
 
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const derivClient = new DerivOAuthAndWsClient({
@@ -693,7 +693,7 @@ async function createAuthorizedMockClient(port: number): Promise<DerivOAuthAndWs
   return client;
 }
 
-test('LIVE_DERIV: a contract still running on Deriv at window close is carried over (never fabricated as WON) and later recorded with Deriv\'s actual loss', async () => {
+test('LIVE_DERIV: a contract still running on Deriv at window close is carried over (never fabricated as WON) and later recorded with Deriv\'s actual loss', async (t) => {
   const nowSec = Math.floor(Date.now() / 1000);
   const openPoc: Record<string, unknown> = {
     contract_id: 22283469399,
@@ -722,7 +722,7 @@ test('LIVE_DERIV: a contract still running on Deriv at window close is carried o
     received: [],
   };
   const mock = await createMockDerivServer(state);
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const client = await createAuthorizedMockClient(mock.port);
@@ -803,7 +803,7 @@ test('LIVE_DERIV: a contract still running on Deriv at window close is carried o
   }
 });
 
-test('LIVE_DERIV ledger reconciliation imports Deriv\'s settled NOTOUCH contracts (profit_table) with Deriv\'s exact P&L, without duplicating on repeat', async () => {
+test('LIVE_DERIV ledger reconciliation imports Deriv\'s settled NOTOUCH contracts (profit_table) with Deriv\'s exact P&L, without duplicating on repeat', async (t) => {
   const nowSec = Math.floor(Date.now() / 1000);
   const settledPoc = (contractId: number, status: 'won' | 'lost', profit: string, barrier: string, payout: string): Record<string, unknown> => ({
     contract_id: contractId,
@@ -867,7 +867,7 @@ test('LIVE_DERIV ledger reconciliation imports Deriv\'s settled NOTOUCH contract
     received: [],
   };
   const mock = await createMockDerivServer(state);
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const client = await createAuthorizedMockClient(mock.port);
@@ -929,7 +929,7 @@ test('LIVE_DERIV ledger reconciliation imports Deriv\'s settled NOTOUCH contract
   }
 });
 
-test('LIVE_DERIV: an open Deriv contract the council did not open (Scanner/manual/previous process) is adopted and settled into the ledger', async () => {
+test('LIVE_DERIV: an open Deriv contract the council did not open (Scanner/manual/previous process) is adopted and settled into the ledger', async (t) => {
   const nowSec = Math.floor(Date.now() / 1000);
   const foreignOpen: Record<string, unknown> = {
     contract_id: 22283470000,
@@ -958,7 +958,7 @@ test('LIVE_DERIV: an open Deriv contract the council did not open (Scanner/manua
     received: [],
   };
   const mock = await createMockDerivServer(state);
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const client = await createAuthorizedMockClient(mock.port);
@@ -1002,7 +1002,7 @@ test('LIVE_DERIV: an open Deriv contract the council did not open (Scanner/manua
   }
 });
 
-test('LIVE_DERIV: when the settlement push is missed, the council re-queries Deriv after expiry and records the real result instead of a stale/assumed one', async () => {
+test('LIVE_DERIV: when the settlement push is missed, the council re-queries Deriv after expiry and records the real result instead of a stale/assumed one', async (t) => {
   const nowSec = Math.floor(Date.now() / 1000);
   const staleOpenPoc: Record<string, unknown> = {
     contract_id: 22283469399,
@@ -1031,7 +1031,7 @@ test('LIVE_DERIV: when the settlement push is missed, the council re-queries Der
     received: [],
   };
   const mock = await createMockDerivServer(state);
-  const collector = new SyndicateDataCollector(':memory:');
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const council = new WarRoomCouncilOrchestrator(collector, engine);
   const client = await createAuthorizedMockClient(mock.port);

@@ -171,6 +171,8 @@ function defaultChimeraState(): ChimeraPersistedState {
 export class ChimeraSelfLearningEngine {
   private readonly collector: SyndicateDataCollector;
   private state: ChimeraPersistedState;
+  private initialised = false;
+  private initPromise: Promise<void> | null = null;
 
   // FTRL hyperparameters
   private readonly ftrlAlpha = 0.08;
@@ -186,8 +188,26 @@ export class ChimeraSelfLearningEngine {
 
   constructor(collector: SyndicateDataCollector) {
     this.collector = collector;
-    const saved = this.collector.loadLearningState<ChimeraPersistedState>('chimera_nt_v1');
-    this.state = saved ?? defaultChimeraState();
+    // The persisted state is loaded asynchronously by init() (the ledger on Postgres is async);
+    // until then the engine holds the default state so the constructor stays free of I/O.
+    this.state = defaultChimeraState();
+  }
+
+  /** Loads the persisted CHIMERA state (`chimera_nt_v1`). Await before the first window is processed. */
+  public init(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.collector
+        .loadLearningState<ChimeraPersistedState>('chimera_nt_v1')
+        .then((saved) => {
+          if (saved) this.state = saved;
+          this.initialised = true;
+        })
+        .catch((err) => {
+          this.initPromise = null;
+          throw err;
+        });
+    }
+    return this.initPromise;
   }
 
   public getStateSnapshot(): ChimeraPersistedState {
@@ -195,6 +215,11 @@ export class ChimeraSelfLearningEngine {
   }
 
   public persist(): void {
+    if (!this.initialised) {
+      // Never overwrite persisted learning with the default state because init() has not run yet.
+      console.warn('[chimera] persist() skipped: engine not initialised (call and await init() first).');
+      return;
+    }
     this.collector.saveLearningState('chimera_nt_v1', this.state);
   }
 

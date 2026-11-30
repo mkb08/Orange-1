@@ -234,6 +234,31 @@ export class WarRoomCouncilOrchestrator extends EventEmitter {
     this.resetWindowBuffer(this.currentWindowId, this.symbol);
   }
 
+  private initPromise: Promise<void> | null = null;
+
+  /**
+   * Loads everything the council derives from the durable ledger: the CHIMERA learning state, the next
+   * synthetic paper contract id (contract_id is UNIQUE) and any LIVE_DERIV contract that was still open
+   * when the previous process stopped. The constructor already reads these from the collector's in-memory
+   * mirror, which is empty until the collector itself is initialised — hence this must be awaited after
+   * `collector.init()` and before `start()`.
+   */
+  public init(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.learningEngine.init();
+        this.contractSeq = Math.max(this.contractSeq, this.collector.getMaxPaperContractId() + 1);
+        if (!this.activePosition) {
+          this.activePosition = this.rehydrateOpenLivePosition();
+        }
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
+  }
+
   /** The Deriv session client currently attached to the council (if any). */
   public getActiveSessionClient(): DerivOAuthAndWsClient | null {
     return this.activeSessionClient;

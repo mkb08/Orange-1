@@ -6,7 +6,7 @@ import {
   runAll20QuantitativeAgents,
   TWENTY_AGENT_PROFILES,
 } from './agentsNotouch.ts';
-import { SyndicateDataCollector } from './dataCollector.ts';
+import { makeTestCollector } from './testUtils.ts';
 import { ChimeraSelfLearningEngine } from './selfLearningEngine.ts';
 import {
   buildLast3MinutesMatrixSpecs,
@@ -38,8 +38,8 @@ test('TWENTY_AGENT_PROFILES contains exactly 20 distinct specialized agents', ()
   assert.equal(ids.size, 20);
 });
 
-test('Agent 1 enforces Min 0-2 Reconnaissance hold before t=120s', async () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Agent 1 enforces Min 0-2 Reconnaissance hold before t=120s', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const windowId = 1_700_000_100 - (1_700_000_100 % 300);
   const ticks = buildTicks(windowId, 'compression', 75);
@@ -63,8 +63,8 @@ test('Agent 1 enforces Min 0-2 Reconnaissance hold before t=120s', async () => {
   assert.equal(result.recommendedStakeUsd, 0);
 });
 
-test('Last-3-Minutes compression setup achieves EXECUTE_NOTOUCH consensus across 20 agents', async () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Last-3-Minutes compression setup achieves EXECUTE_NOTOUCH consensus across 20 agents', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const windowId = 1_700_000_400 - (1_700_000_400 % 300);
   const ticks = buildTicks(windowId, 'compression', 165);
@@ -88,8 +88,8 @@ test('Last-3-Minutes compression setup achieves EXECUTE_NOTOUCH consensus across
   assert.ok(result.weightedSurvivalProb > 0.65);
 });
 
-test('Agent 8 vetoes barriers facing an un-swept liquidity magnet', () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Agent 8 vetoes barriers facing an un-swept liquidity magnet', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
   const windowId = 1_700_000_700 - (1_700_000_700 % 300);
   const ticks = buildTicks(windowId, 'magnet_up', 155);

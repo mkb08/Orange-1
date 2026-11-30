@@ -43,6 +43,18 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+/**
+ * Public WebSocket base of this server (`wss://<public host>`), for browsers that load the UI from a
+ * different origin (Vercel proxies /api/* here but cannot proxy WebSocket upgrades). Render injects
+ * RENDER_EXTERNAL_URL; any other host can set PUBLIC_SERVER_URL. When neither is set (local dev, or the
+ * server also serves the UI) the browser uses its own origin.
+ */
+function getRealtimeWsBaseUrl(): string | null {
+  const base = (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_SERVER_URL || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(base)) return null;
+  return base.replace(/^http/i, 'ws');
+}
+
 const dataCollector = new SyndicateDataCollector();
 const learningEngine = new ChimeraSelfLearningEngine(dataCollector);
 const warRoomCouncil = new WarRoomCouncilOrchestrator(dataCollector, learningEngine);
@@ -275,6 +287,11 @@ export function createExpressApp(): express.Express {
       fixedStakeUsd: warRoomCouncil.getOperatorFixedStakeUsd(),
       stakeLockedByOperator: true,
       vercel: Boolean(process.env.VERCEL),
+      // Where the durable ledger lives (credential-free) and where browsers must open the real-time
+      // WebSocket feeds. Behind the Vercel -> Render proxy the page origin cannot serve WebSockets, so
+      // the UI connects to this host directly; null means "same origin as the page".
+      ledger: { storage: dataCollector.storageLabel, pendingWrites: dataCollector.pendingWrites },
+      realtimeBaseUrl: getRealtimeWsBaseUrl(),
     });
   });
 
@@ -1900,15 +1917,20 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // The durable ledger (Neon Postgres in production, embedded PGlite locally) must be hydrated before
+  // the council derives anything from it (next paper contract id, open live positions, CHIMERA state).
+  await dataCollector.init();
+  await warRoomCouncil.init();
+
   httpServer.listen(appConfig.port, '0.0.0.0', () => {
     console.log(`NOTOUCH Syndicate Phase 4 server listening on http://0.0.0.0:${appConfig.port}`);
   });
 
-  // Graceful shutdown for long-running hosts (Cloud Run / containers): on SIGTERM stop accepting new
-  // connections, let in-flight requests (e.g. a War Room step mid-settlement) finish, then exit within
-  // the host's grace period (Cloud Run: 10s) instead of being killed mid-request.
+  // Graceful shutdown for long-running hosts (Render / containers): on SIGTERM stop accepting new
+  // connections, let in-flight requests (e.g. a War Room step mid-settlement) finish, commit every
+  // queued ledger write, then exit within the host's grace period instead of being killed mid-request.
   const shutdown = (signal: string): void => {
-    console.log(`Received ${signal}; draining in-flight requests before exit.`);
+    console.log(`Received ${signal}; draining in-flight requests and committing the ledger before exit.`);
     const forceExit = setTimeout(() => process.exit(1), 9_000);
     forceExit.unref();
     for (const client of wss.clients) {
@@ -1918,7 +1940,12 @@ async function startServer(): Promise<void> {
         // ignore
       }
     }
-    httpServer.close(() => process.exit(0));
+    httpServer.close(() => {
+      dataCollector
+        .close()
+        .catch((err) => console.error('Ledger close failed:', err))
+        .finally(() => process.exit(0));
+    });
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));

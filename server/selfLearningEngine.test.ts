@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SyndicateDataCollector } from './dataCollector.ts';
+import { makeTestCollector } from './testUtils.ts';
 import { ChimeraSelfLearningEngine } from './selfLearningEngine.ts';
 import {
   buildLast3MinutesMatrixSpecs,
@@ -24,9 +24,10 @@ function generateSyntheticM5Ticks(windowId: number, mode: 'calm' | 'spike_up'): 
   return ticks;
 }
 
-test('ChimeraSelfLearningEngine runs Counterfactual Shadow Replay and persists lessons to SQLite', () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('ChimeraSelfLearningEngine runs Counterfactual Shadow Replay and persists lessons to the ledger', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
+  await engine.init();
 
   const windowId = 1_700_000_100 - (1_700_000_100 % 300);
   const calmTicks = generateSyntheticM5Ticks(windowId, 'calm');
@@ -52,6 +53,7 @@ test('ChimeraSelfLearningEngine runs Counterfactual Shadow Replay and persists l
 
   // Verify persistence across reload
   const reloaded = new ChimeraSelfLearningEngine(collector);
+  await reloaded.init();
   const snap = reloaded.getStateSnapshot();
   assert.equal(snap.windowsProcessed, 1);
   assert.ok(snap.ftrlUpdates > 0);
@@ -59,8 +61,8 @@ test('ChimeraSelfLearningEngine runs Counterfactual Shadow Replay and persists l
   assert.ok(Object.keys(snap.banditArms).length > 0);
 });
 
-test('Counterfactual replay catches barrier touches during upward spike and updates Hedge weights', () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('Counterfactual replay catches barrier touches during upward spike and updates Hedge weights', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
 
   const windowId = 1_700_000_400 - (1_700_000_400 % 300);
@@ -83,8 +85,8 @@ test('Counterfactual replay catches barrier touches during upward spike and upda
   assert.notEqual(before[0], after[0]);
 });
 
-test('evaluateAndRankMatrix enforces Symbolic Veto rules on vol expansion spikes', () => {
-  const collector = new SyndicateDataCollector(':memory:');
+test('evaluateAndRankMatrix enforces Symbolic Veto rules on vol expansion spikes', async (t) => {
+  const collector = await makeTestCollector(t);
   const engine = new ChimeraSelfLearningEngine(collector);
 
   const windowId = 1_700_000_700 - (1_700_000_700 % 300);
