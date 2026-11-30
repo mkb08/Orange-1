@@ -39,9 +39,11 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
 
 ### 2. Render — create the backend
 
-1. Push this branch to GitHub (or merge it to `main`; the Blueprint deploys `main` by default — pick the right branch in the next step).
-2. render.com → **New +** → **Blueprint** → connect `mkb08/Orange-1` → Render reads `render.yaml` and shows one service: `orange-notouch-syndicate` (Docker, Free, Frankfurt, health check `/api/health`).
-3. Fill in the prompted values and **Apply**:
+1. render.com → **New +** → **Blueprint** → connect `mkb08/Orange-1` and select the branch that contains the
+   deploy kit (`arena/8f295485-orange-1`; later `main` once merged). Render reads `render.yaml` from it and shows one
+   service: `orange-notouch-syndicate` (Docker, Free, Frankfurt, health check `/api/health`). `render.yaml` sets no
+   `branch`, so the service deploys from exactly the branch the Blueprint is connected to.
+2. Fill in the prompted values and **Apply**:
 
    | Variable | Value |
    | --- | --- |
@@ -50,9 +52,14 @@ Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Re
    | `GEMINI_API_KEYS` / `GROQ_API_KEYS` / `NVIDIA_NIM_API_KEYS` | optional — the council runs without LLMs; paste what you had on Vercel |
 
    (`SESSION_SECRET` is generated; `APP_URL`, cadence and retention values are pre-filled from `render.yaml`.)
-4. Wait for the first build (Docker, 5–10 min). When the service is **Live**, open `https://<service>.onrender.com/api/health`.
+3. Wait for the first build (Docker, 5–10 min). When the service is **Live**, open `https://<service>.onrender.com/api/health`.
    Expect `"ok":true` and `"ledger":{"storage":"postgres://…neon.tech/neondb",…}` (credential-free) — that proves Render ↔ Neon works.
-5. Note the public URL, e.g. `https://orange-notouch-syndicate.onrender.com`. If it is **not** that exact host, edit the three `destination` lines in `vercel.json` and commit.
+4. Note the public URL, e.g. `https://orange-notouch-syndicate.onrender.com`. If it is **not** that exact host, edit the three `destination` lines in `vercel.json` and commit.
+
+> **If the first deploy shows "Failed deploy"** (this happened once: an earlier `render.yaml` pinned `branch: main`,
+> which had no Dockerfile yet): open the service → **Settings → Branch** → set it to the branch the Blueprint uses →
+> **Manual Deploy → Deploy latest commit**. Still failing → open the failed deploy → **Build** tab and read the last lines.
+> As a last resort delete the service and click **Manual sync** on the Blueprint page (env values are prompted again).
 
 ### 3. Vercel — switch the project to "UI + proxy"
 

@@ -17,11 +17,13 @@ services:
     runtime: docker
     plan: free
     region: frankfurt          # keep in the same region as the Neon project (AWS eu-central-1)
-    branch: main
+    # No `branch:` on purpose — Render then deploys from the branch this Blueprint is connected to
+    # (arena/8f295485-orange-1 today; `main` once the Blueprint is pointed there). Pinning `main` here
+    # made the first deploy fail because `main` does not contain the Dockerfile yet.
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health
-    autoDeploy: true
+    autoDeployTrigger: commit  # deploy on every push to the connected branch
     envVars:
       - key: NODE_ENV
         value: production

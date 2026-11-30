@@ -22,6 +22,7 @@ vercel.json
 
 # Tests run in CI, not inside the image
 **/*.test.ts
+server/testUtils.ts
 
 # Misc
 .DS_Store
