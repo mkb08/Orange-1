@@ -15,11 +15,12 @@ interface OAuthWorkspaceProps {
   brainStatus: BrainStatusSnapshot | null;
   redirectUri: string;
   appId: string;
+  patAppId: string;
   oauthError: string | null;
   connectingOAuth: boolean;
   onStartOAuth: () => void;
   onCancelOAuth: () => void;
-  onSubmitFallback: (rawInput: string) => Promise<void>;
+  onSubmitFallback: (rawInput: string, patAppId?: string) => Promise<void>;
   onSwitchAccount: (loginId: string) => Promise<void>;
   onSyncPositions: () => Promise<void>;
   onSellEarly: (contractId: number) => Promise<void>;
@@ -37,6 +38,7 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
   brainStatus,
   redirectUri,
   appId,
+  patAppId,
   oauthError,
   connectingOAuth,
   onStartOAuth,
@@ -51,6 +53,13 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
   brainVerifying,
 }) => {
   const [fallbackInput, setFallbackInput] = useState('');
+  const [patAppIdInput, setPatAppIdInput] = useState(() => {
+    try {
+      return localStorage.getItem('notouch_deriv_pat_app_id') || '';
+    } catch {
+      return '';
+    }
+  });
   const [submittingFallback, setSubmittingFallback] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
@@ -58,17 +67,24 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
   const [sellingContractId, setSellingContractId] = useState<number | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
 
+  const effectivePatAppId = (patAppIdInput.trim() || patAppId.trim());
+
   const handleFallbackSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
     const trimmed = fallbackInput.trim();
     if (!trimmed) {
-      setLocalError('Paste a full Deriv OAuth callback URL or valid API token first.');
+      setLocalError('Paste a valid Deriv Personal Access Token (PAT) or OAuth callback URL first.');
       return;
+    }
+    if (patAppIdInput.trim()) {
+      try {
+        localStorage.setItem('notouch_deriv_pat_app_id', patAppIdInput.trim());
+      } catch {}
     }
     setSubmittingFallback(true);
     try {
-      await onSubmitFallback(trimmed);
+      await onSubmitFallback(trimmed, effectivePatAppId || undefined);
       setFallbackInput('');
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Failed to parse Deriv OAuth fallback.');
@@ -180,31 +196,46 @@ export const OAuthWorkspace: React.FC<OAuthWorkspaceProps> = ({
           </div>
 
           <form onSubmit={handleFallbackSubmit} className="mt-6 border-t border-slate-200 pt-5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="oauth-fallback-input" className="block text-sm font-medium text-slate-900">
                 Direct Deriv Personal Access Token (PAT) Sign-In
               </label>
-              <span className="text-xs text-slate-500 font-mono-tabular">Deriv Settings → API Token</span>
+              <span className="text-xs text-slate-500 font-mono-tabular">developers.deriv.com → PAT App</span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              Generate a token with <span className="font-semibold text-slate-700">Trade</span> and <span className="font-semibold text-slate-700">Account Management</span> scopes on Deriv.com and paste it here for instant connection:
+              Deriv requires a custom domain to verify OAuth 2.0 Redirect URLs. On <span className="font-mono-tabular">*.vercel.app</span>, register a <span className="font-semibold text-slate-700">PAT-type app</span> with <span className="font-semibold text-slate-700">Trade</span> scope on <span className="font-mono-tabular">developers.deriv.com</span>, then enter its PAT App ID and Personal Access Token below:
             </p>
-            <div className="mt-3 flex flex-col gap-3 sm:flex-row">
-              <input
-                id="oauth-fallback-input"
-                type="text"
-                value={fallbackInput}
-                onChange={(e) => setFallbackInput(e.target.value)}
-                placeholder="e.g. a1-abcdef123456789 or JWT access token"
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono-tabular text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
-              />
-              <button
-                type="submit"
-                disabled={submittingFallback}
-                className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                {submittingFallback ? 'Authenticating PAT...' : 'Connect PAT Token'}
-              </button>
+            <div className="mt-3 space-y-2.5">
+              <div className="flex flex-col gap-1">
+                <label htmlFor="pat-app-id-input" className="text-xs font-medium text-slate-700">
+                  PAT App ID {patAppId ? `(server default: ${patAppId})` : '(from your PAT-type app on developers.deriv.com)'}
+                </label>
+                <input
+                  id="pat-app-id-input"
+                  type="text"
+                  value={patAppIdInput}
+                  onChange={(e) => setPatAppIdInput(e.target.value)}
+                  placeholder={patAppId || 'e.g. your PAT App ID (required for Deriv-App-ID header)'}
+                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono-tabular text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                />
+              </div>
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <input
+                  id="oauth-fallback-input"
+                  type="password"
+                  value={fallbackInput}
+                  onChange={(e) => setFallbackInput(e.target.value)}
+                  placeholder="Paste Deriv Personal Access Token (PAT)..."
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono-tabular text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingFallback}
+                  className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  {submittingFallback ? 'Authenticating PAT...' : 'Connect PAT Token'}
+                </button>
+              </div>
             </div>
             {displayError && (
               <div role="alert" className="mt-3 flex items-start gap-2 text-xs text-red-700">

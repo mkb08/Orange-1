@@ -30,6 +30,7 @@ export default function App() {
   const [recentTransactions, setRecentTransactions] = useState<DerivTransaction[]>([]);
 
   const [appId, setAppId] = useState('1089');
+  const [patAppId, setPatAppId] = useState('');
   const [redirectUri, setRedirectUri] = useState(`${window.location.origin}/auth/callback`);
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [connectingOAuth, setConnectingOAuth] = useState(false);
@@ -209,6 +210,7 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.appId) setAppId(data.appId);
+        if (data?.patAppId) setPatAppId(data.patAppId);
         if (data?.redirectUri) setRedirectUri(data.redirectUri);
       })
       .catch(() => {});
@@ -494,17 +496,22 @@ export default function App() {
     }
   };
 
-  const handleSubmitFallback = async (rawInput: string) => {
+  const handleSubmitFallback = async (rawInput: string, overridePatAppId?: string) => {
     clearOAuthWatchers();
     setConnectingOAuth(false);
     setOauthError(null);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (sessionId) headers.Authorization = `Bearer ${sessionId}`;
 
+    const effectivePatAppId = (overridePatAppId || patAppId || '').trim();
     const res = await fetch('/api/deriv/auth/fallback', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ input: rawInput, sessionId }),
+      body: JSON.stringify({
+        input: rawInput,
+        patAppId: effectivePatAppId || undefined,
+        sessionId,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -718,6 +725,7 @@ export default function App() {
             brainStatus={brainStatus}
             redirectUri={redirectUri}
             appId={appId}
+            patAppId={patAppId}
             oauthError={oauthError}
             connectingOAuth={connectingOAuth}
             onStartOAuth={handleStartOAuth}

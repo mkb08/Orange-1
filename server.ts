@@ -125,6 +125,7 @@ interface SealedSessionPayload {
   sid: string;
   am: DerivAuthMode;
   bt: string | null;
+  pa?: string | null;
   al: string | null;
   ac: string | null;
   ab: number | null;
@@ -148,6 +149,7 @@ function exportSessionToken(ctx: SessionContext): string {
     sid: ctx.sessionId,
     am: creds.authMode,
     bt: sharedBearer,
+    pa: creds.patAppId,
     al: status.activeLoginId,
     ac: status.activeCurrency,
     ab: status.activeBalance,
@@ -181,6 +183,7 @@ function resolveSession(token?: string | null): SessionContext | null {
   derivClient.restoreStatelessSession({
     authMode: unpacked.am,
     bearerToken: unpacked.bt,
+    patAppId: unpacked.pa ?? null,
     activeLoginId: unpacked.al,
     activeCurrency: unpacked.ac,
     activeBalance: unpacked.ab,
@@ -266,6 +269,7 @@ export function createExpressApp(): express.Express {
       ok: true,
       phase: 4,
       appId: appConfig.deriv.oauthClientId || appConfig.deriv.appId,
+      patAppId: appConfig.deriv.patAppId || null,
       redirectUri: appConfig.deriv.redirectUri,
       windowSeconds: appConfig.windowDoctrine.windowSeconds,
       vercel: Boolean(process.env.VERCEL),
@@ -884,6 +888,7 @@ export function createExpressApp(): express.Express {
   // 2b. Browser-side PKCE Token Completion (when container REST egress hits Cloudflare WAF)
   app.post('/api/deriv/auth/browser-token-complete', async (req, res) => {
     const accessToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
+    const patAppId = typeof req.body?.patAppId === 'string' ? req.body.patAppId.trim() : '';
     const existingSessionId = extractBearerToken(req) || (typeof req.body?.sessionId === 'string' ? req.body.sessionId : null);
     const authMode = req.body?.authMode === 'pat' ? 'pat' : 'oauth_bearer';
     const rawAccounts = Array.isArray(req.body?.accounts) ? req.body.accounts : undefined;
@@ -895,11 +900,16 @@ export function createExpressApp(): express.Express {
 
     const ctx = getOrCreateSession(existingSessionId);
     try {
-      const status = await ctx.derivClient.ingestOAuthBearerToken(accessToken, rawAccounts, authMode);
+      const status = await ctx.derivClient.ingestOAuthBearerToken(
+        accessToken,
+        rawAccounts,
+        authMode,
+        patAppId || undefined,
+      );
       const clientSessionId = exportSessionToken(ctx);
       res.json({
         sessionId: clientSessionId,
-        appId: appConfig.deriv.appId,
+        appId: ctx.derivClient.getBridgeCredentials().appId,
         status,
         wsFallbackRequired: status.wsFallbackRequired,
         openContracts: ctx.derivClient.getOpenContracts(),
@@ -915,6 +925,7 @@ export function createExpressApp(): express.Express {
   // 3. Manual OAuth Redirect URL / PKCE Callback / API Token Fallback Handler
   app.post('/api/deriv/auth/fallback', async (req, res) => {
     const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
+    const patAppId = typeof req.body?.patAppId === 'string' ? req.body.patAppId.trim() : '';
     const existingSessionId = extractBearerToken(req) || (typeof req.body?.sessionId === 'string' ? req.body.sessionId : null);
 
     let parsed;
@@ -969,7 +980,7 @@ export function createExpressApp(): express.Express {
       } else if (parsed.mode === 'redirect_params') {
         status = await ctx.derivClient.ingestOAuthAccounts(parsed.accounts);
       } else {
-        status = await ctx.derivClient.ingestRawTokens(parsed.rawTokens);
+        status = await ctx.derivClient.ingestRawTokens(parsed.rawTokens, patAppId || undefined);
       }
 
       const clientSessionId = exportSessionToken(ctx);
@@ -982,7 +993,7 @@ export function createExpressApp(): express.Express {
 
       res.json({
         sessionId: clientSessionId,
-        appId: appConfig.deriv.appId,
+        appId: ctx.derivClient.getBridgeCredentials().appId,
         mode: parsed.mode,
         status,
         wsFallbackRequired: status.wsFallbackRequired,

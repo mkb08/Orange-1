@@ -650,6 +650,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   private pendingRawTokens: string[] = [];
   private authMode: DerivAuthMode = 'legacy';
   private bearerToken: string | null = null;
+  private patAppId: string | null = appConfig.deriv.patAppId || null;
   private activeLoginId: string | null = null;
   private activeBalance: number | null = null;
   private activeCurrency: string | null = null;
@@ -728,8 +729,13 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     return [...this.pendingRawTokens];
   }
 
+  private getEffectivePatAppId(): string {
+    return (this.patAppId || appConfig.deriv.patAppId || this.appId).trim();
+  }
+
   public getBridgeCredentials(): {
     appId: string;
+    patAppId: string | null;
     authMode: DerivAuthMode;
     bearerToken: string | null;
     activeLoginId: string | null;
@@ -737,7 +743,8 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     pendingRawTokens: string[];
   } {
     return {
-      appId: this.appId,
+      appId: this.authMode === 'pat' ? this.getEffectivePatAppId() : this.appId,
+      patAppId: this.patAppId,
       authMode: this.authMode,
       bearerToken: this.bearerToken,
       activeLoginId: this.activeLoginId,
@@ -749,6 +756,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   public restoreStatelessSession(snapshot: {
     authMode: DerivAuthMode;
     bearerToken: string | null;
+    patAppId?: string | null;
     activeLoginId: string | null;
     activeCurrency: string | null;
     activeBalance: number | null;
@@ -757,6 +765,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   }): void {
     this.authMode = snapshot.authMode;
     this.bearerToken = snapshot.bearerToken;
+    this.patAppId = snapshot.patAppId?.trim() || appConfig.deriv.patAppId || null;
     this.activeLoginId = snapshot.activeLoginId;
     this.activeCurrency = snapshot.activeCurrency;
     this.activeBalance = snapshot.activeBalance;
@@ -777,7 +786,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     if (!token) {
       throw new Error('No OAuth Bearer token or PAT available to generate Deriv WebSocket OTP.');
     }
-    const patAppId = this.authMode === 'pat' ? this.appId : undefined;
+    const patAppId = this.authMode === 'pat' ? this.getEffectivePatAppId() : undefined;
     const { wsUrl } = await requestDerivWsOtp(token, accountId, patAppId);
     return { wsUrl, accountId };
   }
@@ -824,7 +833,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     ) {
       const token = this.bearerToken || this.accounts.get(this.activeLoginId)?.token;
       if (token) {
-        const patAppId = this.authMode === 'pat' ? this.appId : undefined;
+        const patAppId = this.authMode === 'pat' ? this.getEffectivePatAppId() : undefined;
         const { wsUrl: freshOtpUrl } = await requestDerivWsOtp(token, this.activeLoginId, patAppId);
         this.wsUrl = freshOtpUrl;
         reauthenticatedViaOtp = true;
@@ -1126,6 +1135,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     accessToken: string,
     preloadedAccounts?: DerivLinkedAccount[],
     mode: 'oauth_bearer' | 'pat' = 'oauth_bearer',
+    patAppIdOverride?: string,
   ): Promise<DerivClientStatus> {
     const cleanToken = accessToken.trim();
     if (!cleanToken) {
@@ -1134,8 +1144,11 @@ export class DerivOAuthAndWsClient extends EventEmitter {
 
     this.authMode = mode;
     this.bearerToken = cleanToken;
+    if (patAppIdOverride && patAppIdOverride.trim()) {
+      this.patAppId = patAppIdOverride.trim();
+    }
 
-    const patAppId = mode === 'pat' ? this.appId : undefined;
+    const patAppId = mode === 'pat' ? this.getEffectivePatAppId() : undefined;
     const discoveredAccounts =
       preloadedAccounts && preloadedAccounts.length > 0
         ? preloadedAccounts
@@ -1209,21 +1222,30 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     }
   }
 
-  public async ingestRawTokens(tokens: string[]): Promise<DerivClientStatus> {
+  public async ingestRawTokens(tokens: string[], patAppIdOverride?: string): Promise<DerivClientStatus> {
     if (tokens.length === 0) {
       throw new Error('No Deriv tokens provided.');
+    }
+    if (patAppIdOverride && patAppIdOverride.trim()) {
+      this.patAppId = patAppIdOverride.trim();
     }
 
     // Modern PAT / OAuth Bearer token flow via api.derivws.com
     const firstToken = tokens[0];
     const isExplicitOAuthBearer = firstToken.startsWith('ory_at_') || firstToken.startsWith('eyJ');
     const isExplicitPat = firstToken.startsWith('pat_');
-    const shouldTryModern = isExplicitOAuthBearer || isExplicitPat || !isLegacyNumericAppId(this.appId) || !firstToken.startsWith('a1-');
+    const shouldTryModern =
+      isExplicitOAuthBearer ||
+      isExplicitPat ||
+      Boolean(patAppIdOverride?.trim()) ||
+      Boolean(this.patAppId) ||
+      !isLegacyNumericAppId(this.appId) ||
+      !firstToken.startsWith('a1-');
 
     if (shouldTryModern) {
       const detectedMode: 'oauth_bearer' | 'pat' = isExplicitOAuthBearer ? 'oauth_bearer' : 'pat';
       try {
-        return await this.ingestOAuthBearerToken(firstToken, undefined, detectedMode);
+        return await this.ingestOAuthBearerToken(firstToken, undefined, detectedMode, patAppIdOverride);
       } catch (modernErr) {
         const modernMsg = modernErr instanceof Error ? modernErr.message : String(modernErr);
         if (this.isTransportFailure(modernMsg)) {
@@ -1238,7 +1260,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
         }
         // Only throw immediately for tokens that are unequivocally modern PAT/OAuth Bearer tokens;
         // otherwise allow falling through to legacy WS authorize (e.g. 15-char legacy API tokens).
-        if (isExplicitPat || isExplicitOAuthBearer) {
+        if (isExplicitPat || isExplicitOAuthBearer || Boolean(patAppIdOverride?.trim())) {
           throw modernErr;
         }
       }
@@ -1400,7 +1422,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
 
     if (this.authMode === 'oauth_bearer' || this.authMode === 'pat') {
       const token = this.bearerToken || target.token;
-      const patAppId = this.authMode === 'pat' ? this.appId : undefined;
+      const patAppId = this.authMode === 'pat' ? this.getEffectivePatAppId() : undefined;
       const { wsUrl } = await requestDerivWsOtp(token, target.loginId, patAppId);
       await this.ensureConnected(wsUrl);
 

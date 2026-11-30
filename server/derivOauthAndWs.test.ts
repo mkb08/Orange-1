@@ -701,4 +701,59 @@ test('Serverless Deriv OAuth PKCE uses 32-char hex state + HttpOnly cookie and c
   }
 });
 
+test('PAT sign-in sends dedicated patAppId via Deriv-App-ID header and preserves it in stateless sess1 token', async () => {
+  const prevVercel = process.env.VERCEL;
+  process.env.VERCEL = '1';
+
+  const app = createExpressApp();
+  const srv = http.createServer(app);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+
+  const origFetch = globalThis.fetch;
+  const seenAppIds: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const hdrs = new Headers(init?.headers);
+    if (url.includes('/options/accounts') && !url.includes('/otp')) {
+      seenAppIds.push(hdrs.get('Deriv-App-ID') || '');
+      return new Response(
+        JSON.stringify({
+          data: [{ account_id: 'VRTC77777', account_type: 'demo', currency: 'USD', balance: 10000 }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/otp')) {
+      seenAppIds.push(hdrs.get('Deriv-App-ID') || '');
+      return new Response(JSON.stringify({ data: { url: 'ws://127.0.0.1:1/websockets/v3' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const res = await origFetch(`http://127.0.0.1:${port}/api/deriv/auth/fallback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: 'pat_test_token_abcdef1234', patAppId: 'PAT_APP_XYZ99' }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { sessionId: string; appId: string; status: { activeLoginId: string } };
+    assert.equal(body.appId, 'PAT_APP_XYZ99');
+    assert.equal(body.status.activeLoginId, 'VRTC77777');
+    assert.ok(body.sessionId.startsWith('sess1.'));
+    assert.ok(seenAppIds.length >= 2);
+    assert.ok(seenAppIds.every((id) => id === 'PAT_APP_XYZ99'), `Expected Deriv-App-ID PAT_APP_XYZ99, got ${JSON.stringify(seenAppIds)}`);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
 

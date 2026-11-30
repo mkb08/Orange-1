@@ -7,6 +7,7 @@ export interface AppConfig {
   appUrl: string;
   deriv: {
     appId: string;
+    patAppId: string;
     oauthClientId: string;
     oauthClientSecret: string;
     oauthAuthorizeUrl: string;
@@ -75,6 +76,7 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     '',
   );
   const derivAppId = (env.DERIV_APP_ID || env.DERIV_CLIENT_ID || env.DERIV_OAUTH_CLIENT_ID || '1089').trim();
+  const derivPatAppId = (env.DERIV_PAT_APP_ID || '').trim();
   const derivOauthClientId = (env.DERIV_OAUTH_CLIENT_ID || env.DERIV_CLIENT_ID || derivAppId).trim();
   const derivOauthClientSecret = (env.DERIV_OAUTH_CLIENT_SECRET || env.DERIV_CLIENT_SECRET || '').trim();
   const explicitRedirect = (env.DERIV_REDIRECT_URI || '').trim();
@@ -85,6 +87,7 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     appUrl: rawAppUrl,
     deriv: {
       appId: derivAppId,
+      patAppId: derivPatAppId,
       oauthClientId: derivOauthClientId,
       oauthClientSecret: derivOauthClientSecret,
       oauthAuthorizeUrl: (env.DERIV_OAUTH_AUTHORIZE_URL || 'https://auth.deriv.com/oauth2/auth').trim(),
