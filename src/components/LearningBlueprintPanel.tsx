@@ -64,7 +64,7 @@ export const LearningBlueprintPanel: React.FC<LearningBlueprintPanelProps> = ({
             20-Agent NOTOUCH Syndicate — Full-Stack TypeScript Implementation Map
           </h2>
           <p className="mt-2 text-sm text-slate-600">
-            All 4 phases are implemented and live on this runtime: Deriv OAuth + WS multiplexer, 8D Matrix + CHIMERA-NT SQLite replay, all 20 specialized NOTOUCH quantitative agents, and the live War Room Council with Agent 16 early-sell guardian and Config Matrix heatmap.
+            All 4 phases are implemented and live on this runtime: Deriv OAuth + WS multiplexer, 8D Matrix + CHIMERA-NT corpus replay, all 20 specialized NOTOUCH quantitative agents, and the live War Room Council with Agent 16 early-sell guardian and Config Matrix heatmap.
           </p>
 
           <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">

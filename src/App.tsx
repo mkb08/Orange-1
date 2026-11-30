@@ -774,7 +774,7 @@ export default function App() {
           <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-6 py-3.5">
               <div className="text-xs text-slate-600">
-                Inspect live 8D Config Matrix tensor & SQLite shadow replay or switch to the 7-Method Learning Council & 4-Phase Roadmap.
+                Inspect live 8D Config Matrix tensor & persisted shadow replay or switch to the 7-Method Learning Council & 4-Phase Roadmap.
               </div>
               <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs">
                 <button

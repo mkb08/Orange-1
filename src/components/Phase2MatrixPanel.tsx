@@ -449,7 +449,7 @@ export const Phase2MatrixPanel: React.FC = () => {
         <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-6">
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>SQLite Persistent Corpus & CHIMERA-NT State</span>
+            <span>Postgres Persistent Corpus &amp; CHIMERA-NT State</span>
           </div>
           <h3 className="mt-1 text-base font-semibold text-slate-900">
             Self-Learning Engine Telemetry
@@ -521,7 +521,7 @@ export const Phase2MatrixPanel: React.FC = () => {
 
           {!learningData || learningData.recentLessons.length === 0 ? (
             <p className="mt-4 text-sm text-slate-500">
-              No completed window lessons recorded yet. Click <strong>Run Shadow Replay & Learn</strong> above to execute a full Last-3-Minutes counterfactual replay and persist the learned lesson into SQLite.
+              No completed window lessons recorded yet. Click <strong>Run Shadow Replay & Learn</strong> above to execute a full Last-3-Minutes counterfactual replay and persist the learned lesson into the Postgres ledger.
             </p>
           ) : (
             <div className="mt-4 space-y-3">
