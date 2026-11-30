@@ -24,6 +24,8 @@ export interface AppConfig {
     pingIntervalMs: number;
     requestTimeoutMs: number;
     maxReconnectDelayMs: number;
+    /** Lookback window used when importing Deriv's settled NOTOUCH contracts (profit_table) into the ledger. */
+    ledgerLookbackHours: number;
   };
   windowDoctrine: {
     windowSeconds: number;
@@ -120,6 +122,7 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       pingIntervalMs: 25_000,
       requestTimeoutMs: 12_000,
       maxReconnectDelayMs: 30_000,
+      ledgerLookbackHours: Math.max(1, Number(env.DERIV_LEDGER_LOOKBACK_HOURS || 24) || 24),
     },
     windowDoctrine: {
       windowSeconds: 300,

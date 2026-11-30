@@ -1,5 +1,6 @@
 import type {
   AccountType,
+  DerivClosedContract,
   DerivOpenContract,
   DerivStatusSnapshot,
   DerivSymbolItem,
@@ -138,6 +139,65 @@ export interface BrowserBridgeState {
   status: DerivStatusSnapshot;
   openContracts: DerivOpenContract[];
   recentTransactions: DerivTransaction[];
+  /** Deriv's settled NOTOUCH contracts (profit_table), newest first — mirrors the Deriv "Closed" tab. */
+  settledContracts: DerivClosedContract[];
+}
+
+function toDerivNumber(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function toDerivEpochSeconds(value: unknown): number {
+  const num = Number(value);
+  if (Number.isFinite(num) && num > 0) return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+  }
+  return 0;
+}
+
+/** Parses one `profit_table.transactions[]` row (field names vary slightly across Deriv API generations). */
+export function parseDerivProfitTableTransaction(row: Record<string, unknown>): DerivClosedContract | null {
+  const contractId = Number(row.contract_id);
+  if (!Number.isFinite(contractId) || contractId <= 0) return null;
+  const shortcode = String(row.shortcode || '');
+  const sellTime =
+    toDerivEpochSeconds(row.sell_time) ||
+    toDerivEpochSeconds(row.sell_timestamp) ||
+    toDerivEpochSeconds(row.exit_tick_time) ||
+    toDerivEpochSeconds(row.exit_tick_timestamp);
+  const purchaseTime =
+    toDerivEpochSeconds(row.purchase_time) ||
+    toDerivEpochSeconds(row.purchase_timestamp) ||
+    toDerivEpochSeconds(row.purchase_datetime);
+  const longcode = String(row.longcode || '');
+  let barrier = String(row.barrier ?? '').trim();
+  if (!barrier) {
+    const shortcodeMatch = /^[A-Za-z0-9]+_.+?_\d{9,11}_\d+[a-zA-Z]_[SP]_([+-]?\d+(?:\.\d+)?)(?:_|$)/.exec(shortcode);
+    const longcodeMatch = /touch\s+([+-]?\d+(?:\.\d+)?)/i.exec(longcode);
+    barrier = shortcodeMatch ? shortcodeMatch[1] : longcodeMatch ? longcodeMatch[1] : '';
+  }
+  return {
+    contractId,
+    symbol: String(row.underlying_symbol || row.underlying || row.symbol || ''),
+    contractType: String(row.contract_type || shortcode.split('_')[0] || ''),
+    buyPrice: toDerivNumber(row.buy_price),
+    sellPrice: toDerivNumber(row.sell_price),
+    payout: toDerivNumber(row.payout),
+    profit: toDerivNumber(row.profit),
+    status: String(row.status || (Number(row.profit) >= 0 ? 'won' : 'lost')).toLowerCase(),
+    barrier,
+    entrySpot: toDerivNumber(row.entry_spot ?? row.entry_tick),
+    exitSpot: toDerivNumber(row.exit_spot ?? row.exit_tick),
+    purchaseTime,
+    sellTime: sellTime || purchaseTime,
+    dateExpiry: toDerivEpochSeconds(row.date_expiry),
+    longcode,
+    shortcode,
+  };
 }
 
 type PendingCall = {
@@ -190,6 +250,8 @@ export class DerivBrowserWsBridge {
   private lastError: string | null = null;
   private openContracts = new Map<number, DerivOpenContract>();
   private recentTransactions: DerivTransaction[] = [];
+  private settledContracts = new Map<number, DerivClosedContract>();
+  private closedSyncTimer: number | null = null;
   private pingInterval: number | null = null;
   private onStateUpdate: ((state: BrowserBridgeState) => void) | null = null;
 
@@ -243,6 +305,7 @@ export class DerivBrowserWsBridge {
       },
       openContracts: Array.from(this.openContracts.values()),
       recentTransactions: [...this.recentTransactions],
+      settledContracts: Array.from(this.settledContracts.values()).sort((a, b) => b.sellTime - a.sellTime),
     };
   }
 
@@ -398,6 +461,11 @@ export class DerivBrowserWsBridge {
           this.activeBalance = parsedBalAfter;
         }
         this.emitUpdate();
+        // Deriv credits every settlement (and early resale) as a 'sell' transaction: refresh the
+        // closed-contract history shortly after so the ledger sees Deriv's final figures.
+        if (tx.action === 'sell') {
+          this.scheduleClosedContractsSync();
+        }
       }
     } else if (
       msgType === 'proposal_open_contract' &&
@@ -549,6 +617,7 @@ export class DerivBrowserWsBridge {
         this.sendRequest({ balance: 1, subscribe: 1 }),
         this.sendRequest({ transaction: 1, subscribe: 1 }),
         this.syncOpenContracts(),
+        this.syncClosedContracts(),
       ]);
 
       const snap = this.getSnapshot();
@@ -594,6 +663,7 @@ export class DerivBrowserWsBridge {
       this.sendRequest({ balance: 1, subscribe: 1, account: 'current' }),
       this.sendRequest({ transaction: 1, subscribe: 1 }),
       this.syncOpenContracts(),
+      this.syncClosedContracts(),
     ]);
 
     const snap = this.getSnapshot();
@@ -616,6 +686,37 @@ export class DerivBrowserWsBridge {
       }
     }
     return Array.from(this.openContracts.values());
+  }
+
+  /**
+   * Fetches Deriv's settled NOTOUCH contracts (`profit_table`, the Deriv "Closed" tab) and mirrors them
+   * to the server so the War Room ledger can be reconciled with Deriv's real P&L in browser-bridge mode.
+   */
+  public async syncClosedContracts(limit = 100): Promise<DerivClosedContract[]> {
+    if (!this.authorized) return [];
+    const resp = await this.sendRequest({ profit_table: 1, description: 1, limit, offset: 0, sort: 'DESC' });
+    const table = resp.profit_table as { transactions?: unknown } | undefined;
+    const rows = Array.isArray(table?.transactions) ? (table!.transactions as Array<Record<string, unknown>>) : [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      const typeHead = String(row.contract_type || String(row.shortcode || '').split('_')[0] || '')
+        .trim()
+        .split('_')[0]
+        .toUpperCase();
+      if (typeHead !== 'NOTOUCH') continue;
+      const parsed = parseDerivProfitTableTransaction(row);
+      if (parsed) this.settledContracts.set(parsed.contractId, parsed);
+    }
+    this.emitUpdate();
+    return this.getSnapshot().settledContracts;
+  }
+
+  private scheduleClosedContractsSync(delayMs = 1500): void {
+    if (this.closedSyncTimer !== null) window.clearTimeout(this.closedSyncTimer);
+    this.closedSyncTimer = window.setTimeout(() => {
+      this.closedSyncTimer = null;
+      void this.syncClosedContracts().catch(() => {});
+    }, delayMs);
   }
 
   public async getActiveSymbols(): Promise<DerivSymbolItem[]> {
@@ -803,7 +904,7 @@ export class DerivBrowserWsBridge {
       this.activeBalance = balAfter;
       this.emitUpdate();
     }
-    await this.syncOpenContracts().catch(() => {});
+    await Promise.allSettled([this.syncOpenContracts(), this.syncClosedContracts()]);
     return this.getSnapshot();
   }
 
@@ -811,6 +912,10 @@ export class DerivBrowserWsBridge {
     if (this.pingInterval !== null) {
       window.clearInterval(this.pingInterval);
       this.pingInterval = null;
+    }
+    if (this.closedSyncTimer !== null) {
+      window.clearTimeout(this.closedSyncTimer);
+      this.closedSyncTimer = null;
     }
     if (this.ws) {
       this.ws.close();

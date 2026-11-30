@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { createExpressApp } from '../server.ts';
 import { SyndicateDataCollector } from './dataCollector.ts';
 import { DerivOAuthAndWsClient } from './derivOauthAndWs.ts';
@@ -554,3 +554,524 @@ test('REST /api/config/stake locks operator Fixed Stake, rejects invalid stakes,
   }
 });
 
+// ---------------------------------------------------------------------------
+// Deriv ledger fidelity — live contracts must be recorded exactly as Deriv settles them.
+// ---------------------------------------------------------------------------
+
+interface MockDerivServerState {
+  /** proposal_open_contract payload the mock currently reports for the tracked contract (null = unknown contract). */
+  openContract: Record<string, unknown> | null;
+  /** Sold proposal_open_contract payloads served for read-only lookups (profit_table enrichment). */
+  settledPoc: Record<number, Record<string, unknown>>;
+  /** profit_table.transactions rows served by the mock. */
+  profitTable: Array<Record<string, unknown>>;
+  proposalPayoutMultiplier: number;
+  received: Array<Record<string, unknown>>;
+}
+
+async function createMockDerivServer(state: MockDerivServerState): Promise<{
+  wss: WebSocketServer;
+  port: number;
+  push: (payload: Record<string, unknown>) => void;
+}> {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  assert.ok(addr && typeof addr === 'object');
+  let latestSocket: WebSocket | null = null;
+
+  wss.on('connection', (socket) => {
+    latestSocket = socket;
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const reqId = msg.req_id;
+      state.received.push(msg);
+      const send = (payload: Record<string, unknown>) => socket.send(JSON.stringify({ req_id: reqId, ...payload }));
+
+      if (msg.ping) {
+        send({ msg_type: 'ping', ping: 'pong' });
+        return;
+      }
+      if (msg.contracts_for) {
+        send({
+          msg_type: 'contracts_for',
+          contracts_for: {
+            available: [
+              { contract_type: 'NOTOUCH', expiry_type: 'intraday', min_contract_duration: '2m', max_contract_duration: '1d', barrier: '+2.50' },
+            ],
+          },
+        });
+        return;
+      }
+      if (msg.portfolio) {
+        const open = state.openContract && !Number(state.openContract.is_sold) ? state.openContract : null;
+        send({ msg_type: 'portfolio', portfolio: { contracts: open ? [{ contract_id: open.contract_id }] : [] } });
+        return;
+      }
+      if (msg.proposal) {
+        const ask = Number(msg.amount);
+        send({
+          msg_type: 'proposal',
+          proposal: {
+            id: `mock-prop-${ask}`,
+            ask_price: ask,
+            payout: Number((ask * state.proposalPayoutMultiplier).toFixed(2)),
+            spot: 1134.624,
+            date_expiry: Math.floor(Date.now() / 1000) + 120,
+          },
+        });
+        return;
+      }
+      if (msg.buy) {
+        send({
+          msg_type: 'buy',
+          buy: { contract_id: 22283469399, buy_price: 3, payout: 5.83, balance_after: 9927.36, transaction_id: 1 },
+        });
+        if (state.openContract) {
+          send({
+            msg_type: 'proposal_open_contract',
+            subscription: { id: 'poc-sub-1' },
+            proposal_open_contract: state.openContract,
+          });
+        }
+        return;
+      }
+      if (msg.proposal_open_contract) {
+        const contractId = Number(msg.contract_id);
+        const poc =
+          state.openContract && Number(state.openContract.contract_id) === contractId
+            ? state.openContract
+            : state.settledPoc[contractId];
+        if (poc) {
+          send({
+            msg_type: 'proposal_open_contract',
+            ...(msg.subscribe ? { subscription: { id: `poc-sub-${contractId}` } } : {}),
+            proposal_open_contract: poc,
+          });
+        } else {
+          send({ msg_type: 'proposal_open_contract', error: { code: 'InvalidContractId', message: 'Invalid contract id.' } });
+        }
+        return;
+      }
+      if (msg.sell) {
+        // No early resale expected in these scenarios; reject fast instead of letting the request time out.
+        send({ msg_type: 'sell', error: { code: 'SellError', message: 'Mock Deriv rejects early resale.' } });
+        return;
+      }
+      if (msg.profit_table) {
+        send({ msg_type: 'profit_table', profit_table: { count: state.profitTable.length, transactions: state.profitTable } });
+        return;
+      }
+      if (msg.balance) {
+        send({ msg_type: 'balance', balance: { balance: 9927.36, currency: 'USD', loginid: 'VRTC123' } });
+        return;
+      }
+      if (msg.transaction) {
+        send({ msg_type: 'transaction', transaction: { transaction_id: 0 } });
+      }
+    });
+  });
+
+  return {
+    wss,
+    port: addr.port,
+    push: (payload) => latestSocket?.send(JSON.stringify(payload)),
+  };
+}
+
+async function createAuthorizedMockClient(port: number): Promise<DerivOAuthAndWsClient> {
+  const client = new DerivOAuthAndWsClient({
+    appId: '356cSmE88svIoFbsec3K5',
+    wsUrl: `ws://127.0.0.1:${port}/trading/v1/options/ws/demo`,
+  });
+  await client.ensureConnected();
+  const priv = client as unknown as { authorized: boolean; authMode: string; activeLoginId: string; activeCurrency: string };
+  priv.authorized = true;
+  priv.authMode = 'oauth_bearer';
+  priv.activeLoginId = 'VRTC123';
+  priv.activeCurrency = 'USD';
+  return client;
+}
+
+test('LIVE_DERIV: a contract still running on Deriv at window close is carried over (never fabricated as WON) and later recorded with Deriv\'s actual loss', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const openPoc: Record<string, unknown> = {
+    contract_id: 22283469399,
+    underlying_symbol: 'R_100',
+    contract_type: 'NOTOUCH',
+    buy_price: '3.00',
+    bid_price: '2.40',
+    payout: '5.83',
+    profit: '0.00',
+    profit_percentage: 0,
+    entry_spot: '1134.624',
+    current_spot: '1134.624',
+    barrier: '1133.514',
+    date_start: nowSec,
+    date_expiry: nowSec + 120,
+    is_sold: 0,
+    is_valid_to_sell: 1,
+    status: 'open',
+    longcode: 'Win payout if Volatility 100 Index does not touch 1133.514 over the next 2 minutes.',
+  };
+  const state: MockDerivServerState = {
+    openContract: openPoc,
+    settledPoc: {},
+    profitTable: [],
+    proposalPayoutMultiplier: 5.83 / 3,
+    received: [],
+  };
+  const mock = await createMockDerivServer(state);
+  const collector = new SyndicateDataCollector(':memory:');
+  const engine = new ChimeraSelfLearningEngine(collector);
+  const council = new WarRoomCouncilOrchestrator(collector, engine);
+  const client = await createAuthorizedMockClient(mock.port);
+
+  try {
+    council.setOperatorFixedStakeUsd(3);
+    council.configure({ symbol: 'R_100', scenario: 'theta_compression', executionMode: 'LIVE_DERIV', sessionClient: client });
+
+    // t=135s: Last-3-Min consensus fires the live Deriv order (stake $3.00, payout $5.83).
+    for (let i = 0; i < 9; i += 1) {
+      await council.stepCycle(15);
+    }
+    const opened = council.getSnapshot();
+    assert.equal(opened.activePosition?.contractId, 22283469399);
+    assert.equal(opened.activePosition?.mode, 'LIVE_DERIV');
+    assert.equal(opened.activePosition?.stakeUsd, 3);
+    assert.equal(opened.activePosition?.payoutUsd, 5.83);
+    assert.equal(collector.getOpenTrades('LIVE_DERIV').length, 1, 'OPEN live contract must be persisted for restart safety');
+
+    // Run to the 300s window close while Deriv still reports the contract as running.
+    for (let i = 0; i < 12; i += 1) {
+      await council.stepCycle(15);
+    }
+    const atClose = council.getSnapshot();
+    assert.ok(atClose.activePosition, 'live contract must remain tracked after window close');
+    assert.equal(atClose.activePosition!.status, 'OPEN', 'outcome must never be assumed for a live Deriv contract');
+    assert.equal(atClose.closedPositions.length, 0);
+    assert.equal(atClose.cumulativePnlUsd, 0, 'no P&L may be booked before Deriv settles');
+    assert.equal(atClose.winsCount, 0);
+    assert.equal(atClose.lossesCount, 0);
+    assert.ok(atClose.messages.some((m) => /still running on Deriv at window close/i.test(m.text)));
+
+    // A restarted council resumes guarding the same live contract from the persisted ledger.
+    const restarted = new WarRoomCouncilOrchestrator(collector, engine);
+    restarted.configure({ symbol: 'R_100', scenario: 'theta_compression', executionMode: 'LIVE_DERIV' });
+    assert.equal(restarted.getSnapshot().activePosition?.contractId, 22283469399);
+    assert.equal(restarted.getSnapshot().activePosition?.status, 'OPEN');
+    assert.equal(restarted.getSnapshot().cumulativePnlUsd, 0);
+
+    // Deriv settles the contract as a LOSS — the real outcome that used to be booked as "+$2.83 WON".
+    state.openContract = {
+      ...openPoc,
+      is_sold: 1,
+      is_valid_to_sell: 0,
+      status: 'lost',
+      profit: '-3.00',
+      profit_percentage: -100,
+      bid_price: '0.00',
+      current_spot: '1133.500',
+    };
+    const settlementPushed = new Promise<void>((resolve) => client.once('proposal_open_contract', () => resolve()));
+    mock.push({ msg_type: 'proposal_open_contract', proposal_open_contract: state.openContract });
+    await settlementPushed;
+    await council.stepCycle(15);
+
+    const settled = council.getSnapshot();
+    assert.equal(settled.activePosition, null);
+    assert.equal(settled.closedPositions.length, 1);
+    assert.equal(settled.closedPositions[0].contractId, 22283469399);
+    assert.equal(settled.closedPositions[0].status, 'LOST');
+    assert.equal(settled.closedPositions[0].pnlUsd, -3);
+    assert.equal(settled.cumulativePnlUsd, -3);
+    assert.equal(settled.winsCount, 0);
+    assert.equal(settled.lossesCount, 1);
+    assert.equal(collector.getTrade(22283469399)?.outcome, 'LOST');
+    assert.equal(collector.getTrade(22283469399)?.pnl, -3);
+    assert.equal(collector.getOpenTrades('LIVE_DERIV').length, 0);
+
+    // And the restarted council sees the identical Deriv-derived record.
+    const restartedAfter = new WarRoomCouncilOrchestrator(collector, engine);
+    restartedAfter.configure({ executionMode: 'LIVE_DERIV' });
+    assert.equal(restartedAfter.getSnapshot().cumulativePnlUsd, -3);
+    assert.equal(restartedAfter.getSnapshot().lossesCount, 1);
+    assert.equal(restartedAfter.getSnapshot().closedPositions[0].status, 'LOST');
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => mock.wss.close(() => resolve()));
+  }
+});
+
+test('LIVE_DERIV ledger reconciliation imports Deriv\'s settled NOTOUCH contracts (profit_table) with Deriv\'s exact P&L, without duplicating on repeat', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const settledPoc = (contractId: number, status: 'won' | 'lost', profit: string, barrier: string, payout: string): Record<string, unknown> => ({
+    contract_id: contractId,
+    underlying_symbol: 'R_100',
+    contract_type: 'NOTOUCH',
+    buy_price: '3.00',
+    bid_price: '0.00',
+    payout: payout,
+    profit: profit,
+    profit_percentage: 0,
+    entry_spot: '1134.624',
+    current_spot: status === 'lost' ? '1133.500' : '1135.100',
+    barrier,
+    date_start: nowSec - 600,
+    date_expiry: nowSec - 480,
+    is_sold: 1,
+    is_valid_to_sell: 0,
+    status,
+    longcode: `Win payout if Volatility 100 Index does not touch ${barrier} over the next 2 minutes.`,
+  });
+  const profitRow = (
+    contractId: number,
+    status: 'won' | 'lost',
+    profit: string,
+    payout: string,
+    sellPrice: string,
+    ageSec: number,
+  ): Record<string, unknown> => ({
+    contract_id: contractId,
+    contract_type: 'notouch',
+    underlying_symbol: 'R_100',
+    buy_price: '3.00',
+    sell_price: sellPrice,
+    payout,
+    profit,
+    status,
+    is_sold: 1,
+    purchase_timestamp: nowSec - ageSec,
+    sell_timestamp: nowSec - ageSec + 120,
+    longcode: 'Win payout if Volatility 100 Index does not touch 1133.514 over the next 2 minutes.',
+    shortcode: `NOTOUCH_R_100_${nowSec - ageSec}_2m_S_1133.514`,
+  });
+
+  // Deriv "Closed" tab from the operator's screenshot: one -$3.00 loss and three +$0.13 wins.
+  const state: MockDerivServerState = {
+    openContract: null,
+    settledPoc: {
+      22283469399: settledPoc(22283469399, 'lost', '-3.00', '1133.514', '5.83'),
+      22283469120: settledPoc(22283469120, 'won', '0.13', '1136.000', '3.13'),
+      22283469000: settledPoc(22283469000, 'won', '0.13', '1136.000', '3.13'),
+      22283468800: settledPoc(22283468800, 'won', '0.13', '1136.000', '3.13'),
+    },
+    profitTable: [
+      { ...profitRow(22283469500, 'won', '1.00', '6.00', '6.00', 60), contract_type: 'CALL', shortcode: 'CALL_R_100_x' }, // non-NOTOUCH → ignored
+      profitRow(22283469399, 'lost', '-3.00', '5.83', '0.00', 600),
+      profitRow(22283469120, 'won', '0.13', '3.13', '3.13', 900),
+      profitRow(22283469000, 'won', '0.13', '3.13', '3.13', 1200),
+      profitRow(22283468800, 'won', '0.13', '3.13', '3.13', 1500),
+    ],
+    proposalPayoutMultiplier: 1.04,
+    received: [],
+  };
+  const mock = await createMockDerivServer(state);
+  const collector = new SyndicateDataCollector(':memory:');
+  const engine = new ChimeraSelfLearningEngine(collector);
+  const council = new WarRoomCouncilOrchestrator(collector, engine);
+  const client = await createAuthorizedMockClient(mock.port);
+
+  try {
+    council.configure({ symbol: 'R_100', scenario: 'theta_compression', executionMode: 'LIVE_DERIV', sessionClient: client });
+    assert.equal(council.getSnapshot().cumulativePnlUsd, 0);
+
+    const result = await council.reconcileLedgerWithDeriv();
+    assert.deepEqual(result, { imported: 4, adopted: 0, settled: 0 });
+
+    const snap = council.getSnapshot();
+    assert.equal(snap.closedPositions.length, 4);
+    assert.equal(snap.cumulativePnlUsd, -2.61, 'P&L must equal Deriv: -3.00 + 0.13 + 0.13 + 0.13');
+    assert.equal(snap.winsCount, 3);
+    assert.equal(snap.lossesCount, 1);
+    assert.equal(snap.earlyProfitSaves, 0);
+    assert.equal(snap.earlyRescueSaves, 0);
+    assert.ok(snap.closedPositions.every((p) => p.source === 'DERIV_IMPORT' && p.mode === 'LIVE_DERIV'));
+    assert.ok(snap.closedPositions.every((p) => p.stakeUsd === 3));
+
+    // Newest first; the loss keeps Deriv's exact figures and derives LOWER -1.11 from Deriv's barrier/entry spot.
+    assert.equal(snap.closedPositions[0].contractId, 22283469399);
+    assert.equal(snap.closedPositions[0].status, 'LOST');
+    assert.equal(snap.closedPositions[0].pnlUsd, -3);
+    assert.equal(snap.closedPositions[0].payoutUsd, 5.83);
+    assert.equal(snap.closedPositions[0].direction, 'LOWER');
+    assert.equal(snap.closedPositions[0].barrierOffset, '-1.11');
+    const wins = snap.closedPositions.filter((p) => p.status === 'WON');
+    assert.equal(wins.length, 3);
+    assert.ok(wins.every((p) => p.pnlUsd === 0.13 && p.payoutUsd === 3.13 && p.direction === 'UPPER'));
+    assert.equal(collector.getTrade(22283469500), null, 'non-NOTOUCH contracts must not enter the ledger');
+    assert.ok(snap.messages.some((m) => /Deriv ledger reconciliation/.test(m.text)));
+
+    const profitTableReq = state.received.find((r) => r.profit_table === 1);
+    assert.ok(profitTableReq);
+    assert.equal(profitTableReq!.limit, 100);
+    assert.equal(profitTableReq!.sort, 'DESC');
+    assert.equal(typeof profitTableReq!.date_from, 'number');
+
+    // Repeating reconciliation is idempotent (dedupe by contract_id) and keeps Deriv's totals.
+    const again = await council.reconcileLedgerWithDeriv();
+    assert.equal(again.imported, 0);
+    const snapAgain = council.getSnapshot();
+    assert.equal(snapAgain.closedPositions.length, 4);
+    assert.equal(snapAgain.cumulativePnlUsd, -2.61);
+    assert.equal(snapAgain.winsCount, 3);
+    assert.equal(snapAgain.lossesCount, 1);
+
+    // Paper simulations never pollute the live Deriv record (and vice versa).
+    council.configure({ executionMode: 'PAPER_SANDBOX' });
+    const paperSnap = council.getSnapshot();
+    assert.equal(paperSnap.cumulativePnlUsd, 0);
+    assert.equal(paperSnap.closedPositions.length, 0);
+    assert.equal(paperSnap.winsCount, 0);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => mock.wss.close(() => resolve()));
+  }
+});
+
+test('LIVE_DERIV: an open Deriv contract the council did not open (Scanner/manual/previous process) is adopted and settled into the ledger', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const foreignOpen: Record<string, unknown> = {
+    contract_id: 22283470000,
+    underlying_symbol: 'R_100',
+    contract_type: 'NOTOUCH',
+    buy_price: '3.00',
+    bid_price: '2.70',
+    payout: '3.13',
+    profit: '-0.30',
+    profit_percentage: -10,
+    entry_spot: '1134.624',
+    current_spot: '1134.700',
+    barrier: '1136.000',
+    date_start: nowSec - 30,
+    date_expiry: nowSec + 90,
+    is_sold: 0,
+    is_valid_to_sell: 1,
+    status: 'open',
+    longcode: 'Win payout if Volatility 100 Index does not touch 1136.000 over the next 2 minutes.',
+  };
+  const state: MockDerivServerState = {
+    openContract: foreignOpen,
+    settledPoc: {},
+    profitTable: [],
+    proposalPayoutMultiplier: 1.04,
+    received: [],
+  };
+  const mock = await createMockDerivServer(state);
+  const collector = new SyndicateDataCollector(':memory:');
+  const engine = new ChimeraSelfLearningEngine(collector);
+  const council = new WarRoomCouncilOrchestrator(collector, engine);
+  const client = await createAuthorizedMockClient(mock.port);
+
+  try {
+    council.configure({ symbol: 'R_100', scenario: 'theta_compression', executionMode: 'LIVE_DERIV', sessionClient: client });
+    const result = await council.reconcileLedgerWithDeriv();
+    assert.equal(result.adopted, 1);
+
+    const adopted = council.getSnapshot().activePosition;
+    assert.ok(adopted);
+    assert.equal(adopted!.contractId, 22283470000);
+    assert.equal(adopted!.source, 'DERIV_IMPORT');
+    assert.equal(adopted!.status, 'OPEN');
+    assert.equal(adopted!.direction, 'UPPER');
+    assert.equal(adopted!.barrierOffset, '+1.376');
+    assert.equal(adopted!.stakeUsd, 3);
+    assert.equal(adopted!.payoutUsd, 3.13);
+    assert.equal(adopted!.pnlUsd, -0.3, 'mark-to-market P&L comes from Deriv');
+    assert.ok(council.getSnapshot().messages.some((m) => /Tracking open Deriv NOTOUCH contract #22283470000/.test(m.text)));
+
+    // Deriv settles it as a win → recorded with Deriv's +$0.13, not an assumed payout.
+    state.openContract = { ...foreignOpen, is_sold: 1, is_valid_to_sell: 0, status: 'won', profit: '0.13', bid_price: '3.13', current_spot: '1135.950' };
+    const settlementPushed = new Promise<void>((resolve) => client.once('proposal_open_contract', () => resolve()));
+    mock.push({ msg_type: 'proposal_open_contract', proposal_open_contract: state.openContract });
+    await settlementPushed;
+    await council.stepCycle(15);
+    assert.ok(!state.received.some((r) => r.sell), 'Guardian must not have tried to resale a safe contract');
+
+    const snap = council.getSnapshot();
+    assert.equal(snap.activePosition, null);
+    assert.equal(snap.closedPositions.length, 1);
+    assert.equal(snap.closedPositions[0].status, 'WON');
+    assert.equal(snap.closedPositions[0].pnlUsd, 0.13);
+    assert.equal(snap.cumulativePnlUsd, 0.13);
+    assert.equal(snap.winsCount, 1);
+    assert.equal(snap.lossesCount, 0);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => mock.wss.close(() => resolve()));
+  }
+});
+
+test('LIVE_DERIV: when the settlement push is missed, the council re-queries Deriv after expiry and records the real result instead of a stale/assumed one', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const staleOpenPoc: Record<string, unknown> = {
+    contract_id: 22283469399,
+    underlying_symbol: 'R_100',
+    contract_type: 'NOTOUCH',
+    buy_price: '3.00',
+    bid_price: '2.40',
+    payout: '5.83',
+    profit: '-0.60',
+    profit_percentage: -20,
+    entry_spot: '1134.624',
+    current_spot: '1134.100',
+    barrier: '1133.514',
+    date_start: nowSec - 240,
+    date_expiry: nowSec - 60, // already expired: Deriv must have settled it by now
+    is_sold: 0,
+    is_valid_to_sell: 1,
+    status: 'open',
+    longcode: 'Win payout if Volatility 100 Index does not touch 1133.514 over the next 2 minutes.',
+  };
+  const state: MockDerivServerState = {
+    openContract: staleOpenPoc,
+    settledPoc: {},
+    profitTable: [],
+    proposalPayoutMultiplier: 5.83 / 3,
+    received: [],
+  };
+  const mock = await createMockDerivServer(state);
+  const collector = new SyndicateDataCollector(':memory:');
+  const engine = new ChimeraSelfLearningEngine(collector);
+  const council = new WarRoomCouncilOrchestrator(collector, engine);
+  const client = await createAuthorizedMockClient(mock.port);
+
+  try {
+    council.setOperatorFixedStakeUsd(3);
+    council.configure({ symbol: 'R_100', scenario: 'theta_compression', executionMode: 'LIVE_DERIV', sessionClient: client });
+    for (let i = 0; i < 9; i += 1) {
+      await council.stepCycle(15);
+    }
+    assert.equal(council.getSnapshot().activePosition?.contractId, 22283469399);
+
+    // Deriv settles the contract (lost) but the proposal_open_contract push never reaches us.
+    const lookupsBefore = state.received.filter((r) => r.proposal_open_contract === 1 && !r.subscribe).length;
+    state.openContract = {
+      ...staleOpenPoc,
+      is_sold: 1,
+      is_valid_to_sell: 0,
+      status: 'lost',
+      profit: '-3.00',
+      profit_percentage: -100,
+      bid_price: '0.00',
+      current_spot: '1133.500',
+    };
+    // Model real step spacing (the council throttles direct settlement lookups to one per second).
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await council.stepCycle(15);
+
+    const lookupsAfter = state.received.filter((r) => r.proposal_open_contract === 1 && !r.subscribe).length;
+    assert.ok(lookupsAfter > lookupsBefore, 'council must actively re-query Deriv for the expired contract');
+    const snap = council.getSnapshot();
+    assert.equal(snap.activePosition, null);
+    assert.equal(snap.closedPositions.length, 1);
+    assert.equal(snap.closedPositions[0].status, 'LOST');
+    assert.equal(snap.closedPositions[0].pnlUsd, -3);
+    assert.equal(snap.cumulativePnlUsd, -3);
+    assert.equal(snap.lossesCount, 1);
+    assert.equal(snap.winsCount, 0);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => mock.wss.close(() => resolve()));
+  }
+});

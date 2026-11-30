@@ -5,6 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { sanitizeFixedStakeUsd } from './config.ts';
 import type { ReconMetrics, TickPoint } from './windowClockAndMatrix.ts';
 
+export type StoredTradeOutcome = 'OPEN' | 'WON' | 'LOST' | 'EARLY_SELL_PROFIT' | 'EARLY_SELL_RESCUE';
+export type StoredTradeMode = 'PAPER_SANDBOX' | 'LIVE_DERIV';
+/** WARROOM = opened by the War Room council; DERIV_IMPORT = settled NOTOUCH contract imported from Deriv (profit_table). */
+export type StoredTradeSource = 'WARROOM' | 'DERIV_IMPORT';
+
 export interface StoredTradeRecord {
   contractId: number;
   windowId: number;
@@ -19,7 +24,7 @@ export interface StoredTradeRecord {
   payout: number;
   entrySpot: number;
   exitSpot: number;
-  outcome: 'WON' | 'LOST' | 'EARLY_SELL_PROFIT' | 'EARLY_SELL_RESCUE';
+  outcome: StoredTradeOutcome;
   pnl: number;
   maeDistance: number;
   maeRatio: number;
@@ -27,6 +32,29 @@ export interface StoredTradeRecord {
   autopsySummary: string;
   createdAt: number;
   closedAt: number;
+  /** Defaults to PAPER_SANDBOX for rows written before the ledger was mode-aware. */
+  mode?: StoredTradeMode;
+  /** Defaults to WARROOM for rows written before Deriv reconciliation existed. */
+  source?: StoredTradeSource;
+  cellKey?: string;
+  /** Lossless WarRoomPosition snapshot so a restarted process can rehydrate the exact ledger row. */
+  positionJson?: string | null;
+}
+
+export interface StoredTradeRow extends StoredTradeRecord {
+  mode: StoredTradeMode;
+  source: StoredTradeSource;
+  cellKey: string;
+  positionJson: string | null;
+}
+
+export interface StoredTradeTotals {
+  count: number;
+  pnlUsd: number;
+  wins: number;
+  losses: number;
+  earlyProfitSaves: number;
+  earlyRescueSaves: number;
 }
 
 export interface CounterfactualReplayRow {
@@ -161,7 +189,11 @@ export class SyndicateDataCollector {
         best_entry_sec INTEGER NOT NULL,
         autopsy_summary TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        closed_at INTEGER NOT NULL
+        closed_at INTEGER NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'PAPER_SANDBOX',
+        source TEXT NOT NULL DEFAULT 'WARROOM',
+        cell_key TEXT NOT NULL DEFAULT '',
+        position_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS counterfactual_replays (
@@ -209,6 +241,25 @@ export class SyndicateDataCollector {
         UNIQUE(window_id, symbol)
       );
     `);
+
+    // Ledger migration for databases created before mode/source-aware trade recording:
+    // add the new columns in place so existing trade history is preserved (not dropped). The
+    // mode/closed_at index is only created afterwards because it references the migrated columns.
+    const tradeColumns = new Set(
+      (this.db.prepare('PRAGMA table_info(trades)').all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    const additiveColumns: Array<[string, string]> = [
+      ['mode', "TEXT NOT NULL DEFAULT 'PAPER_SANDBOX'"],
+      ['source', "TEXT NOT NULL DEFAULT 'WARROOM'"],
+      ['cell_key', "TEXT NOT NULL DEFAULT ''"],
+      ['position_json', 'TEXT'],
+    ];
+    for (const [column, definition] of additiveColumns) {
+      if (!tradeColumns.has(column)) {
+        this.db.exec(`ALTER TABLE trades ADD COLUMN ${column} ${definition};`);
+      }
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_trades_mode_closed ON trades(mode, closed_at);');
   }
 
   public insertTick(symbol: string, tick: TickPoint, windowId: number, elapsedSec: number): void {
@@ -333,15 +384,19 @@ export class SyndicateDataCollector {
   }
 
   public recordTradeAutopsy(trade: StoredTradeRecord): void {
+    const mode = trade.mode ?? 'PAPER_SANDBOX';
+    const source = trade.source ?? 'WARROOM';
     this.db
       .prepare(
         `INSERT INTO trades (
           contract_id, window_id, symbol, account_login_id, account_type,
           barrier, direction, entry_elapsed_sec, duration_spec, stake, payout,
           entry_spot, exit_spot, outcome, pnl, mae_distance, mae_ratio,
-          best_entry_sec, autopsy_summary, created_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          best_entry_sec, autopsy_summary, created_at, closed_at,
+          mode, source, cell_key, position_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(contract_id) DO UPDATE SET
+          payout = excluded.payout,
           exit_spot = excluded.exit_spot,
           outcome = excluded.outcome,
           pnl = excluded.pnl,
@@ -349,7 +404,8 @@ export class SyndicateDataCollector {
           mae_ratio = excluded.mae_ratio,
           best_entry_sec = excluded.best_entry_sec,
           autopsy_summary = excluded.autopsy_summary,
-          closed_at = excluded.closed_at`,
+          closed_at = excluded.closed_at,
+          position_json = COALESCE(excluded.position_json, trades.position_json)`,
       )
       .run(
         trade.contractId,
@@ -373,7 +429,160 @@ export class SyndicateDataCollector {
         trade.autopsySummary,
         trade.createdAt,
         trade.closedAt,
+        mode,
+        source,
+        trade.cellKey ?? '',
+        trade.positionJson ?? null,
       );
+  }
+
+  /**
+   * Ledger reconciliation with Deriv's authoritative settlement record (profit_table /
+   * proposal_open_contract). Deriv's financial fields (stake, payout, profit, outcome) win over any
+   * locally estimated values; War Room metadata (cell key, entry timing, ...) is preserved when the
+   * contract was originally opened by the War Room.
+   */
+  public recordDerivSettledContract(trade: StoredTradeRecord & { source: 'DERIV_IMPORT' }): void {
+    this.db
+      .prepare(
+        `INSERT INTO trades (
+          contract_id, window_id, symbol, account_login_id, account_type,
+          barrier, direction, entry_elapsed_sec, duration_spec, stake, payout,
+          entry_spot, exit_spot, outcome, pnl, mae_distance, mae_ratio,
+          best_entry_sec, autopsy_summary, created_at, closed_at,
+          mode, source, cell_key, position_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'LIVE_DERIV', 'DERIV_IMPORT', ?, ?)
+        ON CONFLICT(contract_id) DO UPDATE SET
+          symbol = excluded.symbol,
+          account_login_id = excluded.account_login_id,
+          account_type = excluded.account_type,
+          stake = excluded.stake,
+          payout = excluded.payout,
+          exit_spot = excluded.exit_spot,
+          outcome = excluded.outcome,
+          pnl = excluded.pnl,
+          autopsy_summary = CASE WHEN trades.source = 'WARROOM' THEN trades.autopsy_summary ELSE excluded.autopsy_summary END,
+          closed_at = excluded.closed_at,
+          position_json = CASE WHEN trades.source = 'WARROOM' THEN trades.position_json ELSE excluded.position_json END`,
+      )
+      .run(
+        trade.contractId,
+        trade.windowId,
+        trade.symbol,
+        trade.accountLoginId,
+        trade.accountType,
+        trade.barrier,
+        trade.direction,
+        trade.entryElapsedSec,
+        trade.durationSpec,
+        trade.stake,
+        trade.payout,
+        trade.entrySpot,
+        trade.exitSpot,
+        trade.outcome,
+        trade.pnl,
+        trade.maeDistance,
+        trade.maeRatio,
+        trade.bestEntrySec,
+        trade.autopsySummary,
+        trade.createdAt,
+        trade.closedAt,
+        trade.cellKey ?? '',
+        trade.positionJson ?? null,
+      );
+  }
+
+  /** Highest synthetic (paper) contract id already stored, so a restarted process never reuses one. */
+  public getMaxPaperContractId(): number {
+    const row = this.db
+      .prepare(`SELECT MAX(contract_id) AS c FROM trades WHERE mode = 'PAPER_SANDBOX' AND contract_id < 1000000000`)
+      .get() as { c: number | null };
+    return typeof row?.c === 'number' ? row.c : 0;
+  }
+
+  public getOpenTrades(mode: StoredTradeMode): StoredTradeRow[] {
+    return this.mapTradeRows(
+      this.db
+        .prepare(`SELECT * FROM trades WHERE mode = ? AND outcome = 'OPEN' ORDER BY created_at DESC`)
+        .all(mode),
+    );
+  }
+
+  public getTrades(options: { mode?: StoredTradeMode; includeOpen?: boolean; limit?: number } = {}): StoredTradeRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.mode) {
+      clauses.push('mode = ?');
+      params.push(options.mode);
+    }
+    if (!options.includeOpen) {
+      clauses.push("outcome != 'OPEN'");
+    }
+    const limit = Math.max(1, Math.min(500, options.limit ?? 50));
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    params.push(limit);
+    return this.mapTradeRows(
+      this.db.prepare(`SELECT * FROM trades ${where} ORDER BY closed_at DESC, contract_id DESC LIMIT ?`).all(...params),
+    );
+  }
+
+  public getTrade(contractId: number): StoredTradeRow | null {
+    const rows = this.mapTradeRows(this.db.prepare(`SELECT * FROM trades WHERE contract_id = ?`).all(contractId));
+    return rows[0] ?? null;
+  }
+
+  /** Aggregated P&L / W-L / Agent 16 saves for one execution mode (open contracts excluded). */
+  public getTradeTotals(mode: StoredTradeMode): StoredTradeTotals {
+    const row = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS count,
+          COALESCE(SUM(pnl), 0) AS pnl,
+          SUM(CASE WHEN pnl >= 0 THEN 1 ELSE 0 END) AS wins,
+          SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses,
+          SUM(CASE WHEN source = 'WARROOM' AND outcome = 'EARLY_SELL_PROFIT' THEN 1 ELSE 0 END) AS tp,
+          SUM(CASE WHEN source = 'WARROOM' AND outcome = 'EARLY_SELL_RESCUE' THEN 1 ELSE 0 END) AS rescue
+        FROM trades WHERE mode = ? AND outcome != 'OPEN'`,
+      )
+      .get(mode) as { count: number; pnl: number; wins: number | null; losses: number | null; tp: number | null; rescue: number | null };
+    return {
+      count: Number(row?.count ?? 0),
+      pnlUsd: Number(row?.pnl ?? 0),
+      wins: Number(row?.wins ?? 0),
+      losses: Number(row?.losses ?? 0),
+      earlyProfitSaves: Number(row?.tp ?? 0),
+      earlyRescueSaves: Number(row?.rescue ?? 0),
+    };
+  }
+
+  private mapTradeRows(rows: unknown[]): StoredTradeRow[] {
+    return (rows as Array<Record<string, unknown>>).map((r) => ({
+      contractId: Number(r.contract_id),
+      windowId: Number(r.window_id),
+      symbol: String(r.symbol),
+      accountLoginId: String(r.account_login_id),
+      accountType: r.account_type === 'real' ? 'real' : 'demo',
+      barrier: String(r.barrier),
+      direction: r.direction === 'UPPER' ? 'UPPER' : 'LOWER',
+      entryElapsedSec: Number(r.entry_elapsed_sec),
+      durationSpec: String(r.duration_spec),
+      stake: Number(r.stake),
+      payout: Number(r.payout),
+      entrySpot: Number(r.entry_spot),
+      exitSpot: Number(r.exit_spot),
+      outcome: String(r.outcome) as StoredTradeOutcome,
+      pnl: Number(r.pnl),
+      maeDistance: Number(r.mae_distance),
+      maeRatio: Number(r.mae_ratio),
+      bestEntrySec: Number(r.best_entry_sec),
+      autopsySummary: String(r.autopsy_summary),
+      createdAt: Number(r.created_at),
+      closedAt: Number(r.closed_at),
+      mode: r.mode === 'LIVE_DERIV' ? 'LIVE_DERIV' : 'PAPER_SANDBOX',
+      source: r.source === 'DERIV_IMPORT' ? 'DERIV_IMPORT' : 'WARROOM',
+      cellKey: String(r.cell_key ?? ''),
+      positionJson: typeof r.position_json === 'string' ? r.position_json : null,
+    }));
   }
 
   public insertCounterfactualReplays(rows: CounterfactualReplayRow[]): void {

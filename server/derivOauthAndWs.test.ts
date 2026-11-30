@@ -757,3 +757,189 @@ test('PAT sign-in sends dedicated patAppId via Deriv-App-ID header and preserves
 });
 
 
+
+test('DerivOAuthAndWsClient fetchClosedNotouchContracts parses profit_table generations, filters non-NOTOUCH, honours date_from, and getContractSettlement mirrors Deriv\'s final state', async () => {
+  const received: Array<Record<string, unknown>> = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  wss.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      const reqId = msg.req_id;
+      received.push(msg);
+      if (msg.ping) {
+        socket.send(JSON.stringify({ msg_type: 'ping', ping: 'pong', req_id: reqId }));
+        return;
+      }
+      if (msg.profit_table) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'profit_table',
+            req_id: reqId,
+            profit_table: {
+              count: 4,
+              transactions: [
+                {
+                  contract_id: 22283469399,
+                  contract_type: 'notouch',
+                  underlying_symbol: 'R_100',
+                  buy_price: '3.00',
+                  sell_price: '0.00',
+                  payout: '5.83',
+                  profit: '-3.00',
+                  status: 'lost',
+                  is_sold: 1,
+                  purchase_timestamp: nowSec - 600,
+                  sell_timestamp: nowSec - 480,
+                  longcode: 'Win payout if Volatility 100 Index does not touch 1133.514 over the next 2 minutes.',
+                  shortcode: `NOTOUCH_R_100_${nowSec - 600}_2m_S_1133.514`,
+                },
+                {
+                  // Legacy field names (purchase_time / sell_time) + lowercase type only in shortcode
+                  contract_id: 22283469120,
+                  underlying: 'R_100',
+                  buy_price: '3.00',
+                  sell_price: '3.13',
+                  payout: '3.13',
+                  profit: '0.13',
+                  status: 'won',
+                  purchase_time: nowSec - 3600 * 30,
+                  sell_time: nowSec - 3600 * 30 + 120,
+                  longcode: 'Win payout if Volatility 100 Index does not touch 1136.000 over the next 2 minutes.',
+                  shortcode: 'notouch_R_100_legacy',
+                },
+                {
+                  contract_id: 22283469000,
+                  contract_type: 'CALL',
+                  underlying_symbol: 'R_100',
+                  buy_price: '3.00',
+                  payout: '6.00',
+                  profit: '3.00',
+                  status: 'won',
+                  purchase_time: nowSec - 100,
+                  sell_time: nowSec - 50,
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.proposal_open_contract) {
+        socket.send(
+          JSON.stringify({
+            msg_type: 'proposal_open_contract',
+            req_id: reqId,
+            proposal_open_contract: {
+              contract_id: Number(msg.contract_id),
+              underlying_symbol: 'R_100',
+              contract_type: 'NOTOUCH',
+              buy_price: '3.00',
+              bid_price: '0.00',
+              payout: '5.83',
+              profit: '-3.00',
+              profit_percentage: -100,
+              entry_spot: '1134.624',
+              current_spot: '1133.500',
+              barrier: '1133.514',
+              date_start: nowSec - 600,
+              date_expiry: nowSec - 480,
+              is_sold: 1,
+              is_valid_to_sell: 0,
+              status: 'lost',
+              longcode: 'x',
+            },
+          }),
+        );
+      }
+    });
+  });
+
+  const client = new DerivOAuthAndWsClient({
+    appId: '356cSmE88svIoFbsec3K5',
+    wsUrl: `ws://127.0.0.1:${addr.port}/trading/v1/options/ws/demo`,
+  });
+
+  try {
+    await client.ensureConnected();
+    (client as unknown as { authorized: boolean }).authorized = true;
+    (client as unknown as { authMode: string }).authMode = 'oauth_bearer';
+    assert.equal(client.supportsDirectRequests(), true);
+
+    const closed = await client.fetchClosedNotouchContracts({ limit: 50, dateFrom: nowSec - 3600 * 24 });
+    const ptReq = received.find((r) => r.profit_table === 1);
+    assert.ok(ptReq);
+    assert.equal(ptReq!.limit, 50);
+    assert.equal(ptReq!.date_from, nowSec - 3600 * 24);
+    assert.equal(ptReq!.sort, 'DESC');
+
+    // The 30h-old NOTOUCH row is outside the 24h lookback; the CALL row is never a NOTOUCH contract.
+    assert.deepEqual(closed.map((c) => c.contractId), [22283469399]);
+    assert.equal(closed[0].profit, -3);
+    assert.equal(closed[0].status, 'lost');
+    assert.equal(closed[0].purchaseTime, nowSec - 600);
+    assert.equal(closed[0].sellTime, nowSec - 480);
+    assert.equal(closed[0].barrier, '1133.514', 'barrier is recovered from the shortcode');
+
+    // Without a lookback, the legacy-named NOTOUCH row is parsed too (type inferred from its shortcode prefix).
+    const all = await client.fetchClosedNotouchContracts({ limit: 50 });
+    assert.deepEqual(all.map((c) => c.contractId).sort(), [22283469120, 22283469399]);
+    const legacy = all.find((c) => c.contractId === 22283469120)!;
+    assert.equal(legacy.profit, 0.13);
+    assert.equal(legacy.status, 'won');
+    assert.equal(legacy.barrier, '1136.000', 'barrier falls back to the longcode when the shortcode has no barrier token');
+    assert.equal(client.getSettledContracts().length, 2);
+
+    // Read-only settlement lookup mirrors Deriv's final state for the contract.
+    const settled = await client.getContractSettlement(22283469399);
+    assert.ok(settled);
+    assert.equal(settled!.isSold, true);
+    assert.equal(settled!.status, 'lost');
+    assert.equal(settled!.profit, -3);
+    assert.ok(client.getOpenContracts().some((c) => c.contractId === 22283469399 && c.isSold));
+    assert.equal(client.getSettledContracts().find((c) => c.contractId === 22283469399)?.profit, -3);
+    const lookup = received.filter((r) => r.proposal_open_contract === 1).pop()!;
+    assert.equal(lookup.contract_id, 22283469399);
+    assert.equal('subscribe' in lookup, false, 'settlement lookup must not subscribe');
+
+    // Browser-bridge mode: no direct Deriv requests may be attempted; mirrored settled contracts are exposed instead.
+    client.applyBrowserBridgeSync({
+      authorized: true,
+      activeLoginId: 'VRTC123',
+      openContracts: [],
+      settledContracts: [
+        {
+          contractId: 1,
+          symbol: 'R_100',
+          contractType: 'NOTOUCH',
+          buyPrice: 3,
+          sellPrice: 3.13,
+          payout: 3.13,
+          profit: 0.13,
+          status: 'won',
+          barrier: '1136.000',
+          entrySpot: 1134.624,
+          exitSpot: 1135.1,
+          purchaseTime: nowSec - 100,
+          sellTime: nowSec - 50,
+          dateExpiry: 0,
+          longcode: '',
+          shortcode: '',
+        },
+      ],
+    });
+    (client as unknown as { wsFallbackRequired: boolean }).wsFallbackRequired = true;
+    client.disconnect();
+    assert.equal(client.supportsDirectRequests(), false);
+    assert.equal((await client.getContractSettlement(1)) === null, true);
+    assert.deepEqual(await client.fetchClosedNotouchContracts(), []);
+    assert.equal(client.getSettledContracts().find((c) => c.contractId === 1)?.profit, 0.13);
+  } finally {
+    client.disconnect();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});

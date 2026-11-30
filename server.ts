@@ -1085,6 +1085,7 @@ export function createExpressApp(): express.Express {
       accounts: Array.isArray(req.body?.accounts) ? req.body.accounts : undefined,
       openContracts: Array.isArray(req.body?.openContracts) ? req.body.openContracts : undefined,
       recentTransactions: Array.isArray(req.body?.recentTransactions) ? req.body.recentTransactions : undefined,
+      settledContracts: Array.isArray(req.body?.settledContracts) ? req.body.settledContracts : undefined,
     });
     res.json({
       status,
@@ -1118,6 +1119,11 @@ export function createExpressApp(): express.Express {
     const ctx = (req as Request & { sessionCtx: SessionContext }).sessionCtx;
     try {
       const openContracts = await ctx.derivClient.syncOpenPositionsFromDeriv();
+      // When the syncing session is the one driving the War Room, also align the trade ledger with
+      // Deriv's settled contracts so the dashboard P&L / W-L match the Deriv "Closed" tab.
+      if (warRoomCouncil.getActiveSessionClient() === ctx.derivClient) {
+        await warRoomCouncil.reconcileLedgerWithDeriv(ctx.derivClient);
+      }
       res.json({
         status: ctx.derivClient.getStatus(),
         openContracts,

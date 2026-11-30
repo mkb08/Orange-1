@@ -57,6 +57,26 @@ export interface DerivTransaction {
   longcode?: string;
 }
 
+/** A NOTOUCH contract Deriv has already settled (profit_table row) — Deriv's authoritative closed-position record. */
+export interface DerivClosedContract {
+  contractId: number;
+  symbol: string;
+  contractType: string;
+  buyPrice: number;
+  sellPrice: number;
+  payout: number;
+  profit: number;
+  status: string;
+  barrier: string;
+  entrySpot: number;
+  exitSpot: number;
+  purchaseTime: number;
+  sellTime: number;
+  dateExpiry: number;
+  longcode: string;
+  shortcode: string;
+}
+
 export interface DerivSymbolItem {
   symbol: string;
   displayName: string;

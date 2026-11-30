@@ -95,6 +95,32 @@ export interface DerivTransactionRecord {
   longcode?: string;
 }
 
+/**
+ * A NOTOUCH contract Deriv has already settled (profit_table row, optionally enriched with
+ * proposal_open_contract telemetry). This is Deriv's authoritative record of a closed position.
+ */
+export interface DerivClosedContract {
+  contractId: number;
+  symbol: string;
+  contractType: string;
+  buyPrice: number;
+  sellPrice: number;
+  payout: number;
+  profit: number;
+  /** Deriv settlement status: 'won' | 'lost' | 'sold' (early resale). */
+  status: string;
+  barrier: string;
+  entrySpot: number;
+  exitSpot: number;
+  /** Epoch seconds. */
+  purchaseTime: number;
+  /** Epoch seconds. */
+  sellTime: number;
+  dateExpiry: number;
+  longcode: string;
+  shortcode: string;
+}
+
 export interface DerivActiveSymbol {
   symbol: string;
   displayName: string;
@@ -637,6 +663,116 @@ function formatBarrierWithSign(rawBarrier: string, wantPositive: boolean): strin
   return cleaned;
 }
 
+function toDerivNumber(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function toDerivEpochSeconds(value: unknown): number {
+  const num = Number(value);
+  if (Number.isFinite(num) && num > 0) {
+    // Some Deriv payloads use milliseconds; normalise anything that looks like ms down to seconds.
+    return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : 0;
+  }
+  return 0;
+}
+
+/** True when a Deriv contract_type / shortcode prefix (e.g. 'NOTOUCH', 'notouch', 'NOTOUCH_R_100_...') is NOTOUCH. */
+function isNotouchContractType(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  return raw.trim().split('_')[0].toUpperCase() === 'NOTOUCH';
+}
+
+/**
+ * Parses a Deriv `proposal_open_contract` payload (stream push or direct lookup) into the
+ * normalised contract shape. Returns null when the payload does not describe a contract.
+ */
+export function parseDerivOpenContract(poc: Record<string, unknown>): DerivOpenContract | null {
+  const contractIdNum = Number(poc.contract_id);
+  if (!Number.isFinite(contractIdNum) || contractIdNum <= 0) return null;
+  return {
+    contractId: contractIdNum,
+    symbol: String(poc.underlying_symbol || poc.underlying || poc.symbol || ''),
+    contractType: String(poc.contract_type || 'NOTOUCH'),
+    buyPrice: toDerivNumber(poc.buy_price),
+    bidPrice: toDerivNumber(poc.bid_price),
+    payout: toDerivNumber(poc.payout),
+    profit: toDerivNumber(poc.profit),
+    profitPercentage: toDerivNumber(poc.profit_percentage),
+    entrySpot: toDerivNumber(poc.entry_spot ?? poc.entry_tick),
+    currentSpot: toDerivNumber(poc.current_spot ?? poc.exit_spot ?? poc.exit_tick),
+    barrier: String(poc.barrier ?? ''),
+    dateStart: toDerivEpochSeconds(poc.date_start),
+    dateExpiry: toDerivEpochSeconds(poc.date_expiry),
+    isSold: Boolean(poc.is_sold) || ['won', 'lost', 'sold'].includes(String(poc.status || '').toLowerCase()),
+    isValidToSell: Boolean(poc.is_valid_to_sell),
+    status: String(poc.status || 'open'),
+    longcode: String(poc.longcode || ''),
+  };
+}
+
+/**
+ * Parses one `profit_table.transactions[]` row into a DerivClosedContract. Field names differ
+ * slightly between Deriv API generations (purchase_time / purchase_timestamp, sell_time /
+ * sell_timestamp / exit_tick_time ...), so every field is resolved defensively.
+ */
+export function parseDerivProfitTableTransaction(row: Record<string, unknown>): DerivClosedContract | null {
+  const contractIdNum = Number(row.contract_id);
+  if (!Number.isFinite(contractIdNum) || contractIdNum <= 0) return null;
+  const shortcode = String(row.shortcode || '');
+  const contractType = String(row.contract_type || shortcode.split('_')[0] || '');
+  const longcode = String(row.longcode || '');
+  const sellTime =
+    toDerivEpochSeconds(row.sell_time) ||
+    toDerivEpochSeconds(row.sell_timestamp) ||
+    toDerivEpochSeconds(row.exit_tick_time) ||
+    toDerivEpochSeconds(row.exit_tick_timestamp) ||
+    toDerivEpochSeconds(row.date_settlement);
+  const purchaseTime =
+    toDerivEpochSeconds(row.purchase_time) ||
+    toDerivEpochSeconds(row.purchase_timestamp) ||
+    toDerivEpochSeconds(row.purchase_datetime) ||
+    toDerivEpochSeconds(row.purchase_date) ||
+    toDerivEpochSeconds(row.date_start);
+
+  // Barrier: prefer an explicit field, then the shortcode (<TYPE>_<SYMBOL>_<START>_<DURATION><UNIT>_<S|P>_<BARRIER>...),
+  // then the human longcode ("... does not touch 1133.51 ...").
+  let barrier = String(row.barrier ?? '').trim();
+  if (!barrier) {
+    const shortcodeMatch = /^[A-Za-z0-9]+_.+?_\d{9,11}_\d+[a-zA-Z]_[SP]_([+-]?\d+(?:\.\d+)?)(?:_|$)/.exec(shortcode);
+    if (shortcodeMatch) {
+      barrier = shortcodeMatch[1];
+    } else {
+      const longcodeMatch = /touch\s+([+-]?\d+(?:\.\d+)?)/i.exec(longcode);
+      if (longcodeMatch) barrier = longcodeMatch[1];
+    }
+  }
+
+  return {
+    contractId: contractIdNum,
+    symbol: String(row.underlying_symbol || row.underlying || row.symbol || ''),
+    contractType,
+    buyPrice: toDerivNumber(row.buy_price),
+    sellPrice: toDerivNumber(row.sell_price),
+    payout: toDerivNumber(row.payout),
+    profit: toDerivNumber(row.profit),
+    status: String(row.status || (Number(row.profit) >= 0 ? 'won' : 'lost')).toLowerCase(),
+    barrier,
+    entrySpot: toDerivNumber(row.entry_spot ?? row.entry_tick),
+    exitSpot: toDerivNumber(row.exit_spot ?? row.exit_tick),
+    purchaseTime,
+    sellTime: sellTime || purchaseTime,
+    dateExpiry: toDerivEpochSeconds(row.date_expiry),
+    longcode,
+    shortcode,
+  };
+}
+
 export class DerivOAuthAndWsClient extends EventEmitter {
   private ws: WebSocket | null = null;
   private reqIdCounter = 1;
@@ -666,6 +802,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
   private activeSubscriptions = new Map<string, string>(); // key -> subscription_id
   private openContracts = new Map<number, DerivOpenContract>();
   private recentTransactions: DerivTransactionRecord[] = [];
+  private settledContracts = new Map<number, DerivClosedContract>();
 
   public readonly appId: string;
   public wsUrl: string;
@@ -797,6 +934,19 @@ export class DerivOAuthAndWsClient extends EventEmitter {
 
   public getRecentTransactions(): DerivTransactionRecord[] {
     return [...this.recentTransactions];
+  }
+
+  /** Closed NOTOUCH contracts known from Deriv (profit_table import or browser-bridge sync), newest first. */
+  public getSettledContracts(): DerivClosedContract[] {
+    return Array.from(this.settledContracts.values()).sort((a, b) => b.sellTime - a.sellTime);
+  }
+
+  /**
+   * Whether this client can issue Deriv requests itself. In Browser-Direct Bridge mode the browser
+   * owns the WebSocket and pushes mirrors to us, so direct requests must not be attempted.
+   */
+  public supportsDirectRequests(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN || (!this.wsFallbackRequired && !this.destroyed);
   }
 
   public async ensureConnected(overrideWsUrl?: string): Promise<void> {
@@ -1057,28 +1207,8 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       payload.proposal_open_contract &&
       typeof payload.proposal_open_contract === 'object'
     ) {
-      const poc = payload.proposal_open_contract as Record<string, unknown>;
-      const contractIdNum = Number(poc.contract_id);
-      if (Number.isFinite(contractIdNum) && contractIdNum > 0) {
-        const contract: DerivOpenContract = {
-          contractId: contractIdNum,
-          symbol: String(poc.underlying_symbol || poc.underlying || poc.symbol || ''),
-          contractType: String(poc.contract_type || 'NOTOUCH'),
-          buyPrice: Number(poc.buy_price ?? 0) || 0,
-          bidPrice: Number(poc.bid_price ?? 0) || 0,
-          payout: Number(poc.payout ?? 0) || 0,
-          profit: Number(poc.profit ?? 0) || 0,
-          profitPercentage: Number(poc.profit_percentage ?? 0) || 0,
-          entrySpot: Number(poc.entry_spot ?? 0) || 0,
-          currentSpot: Number(poc.current_spot ?? 0) || 0,
-          barrier: String(poc.barrier ?? ''),
-          dateStart: Number(poc.date_start ?? 0) || 0,
-          dateExpiry: Number(poc.date_expiry ?? 0) || 0,
-          isSold: Boolean(poc.is_sold),
-          isValidToSell: Boolean(poc.is_valid_to_sell),
-          status: String(poc.status || 'open'),
-          longcode: String(poc.longcode || ''),
-        };
+      const contract = parseDerivOpenContract(payload.proposal_open_contract as Record<string, unknown>);
+      if (contract) {
         this.openContracts.set(contract.contractId, contract);
         this.emit('proposal_open_contract', contract);
       }
@@ -1347,6 +1477,7 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     }>;
     openContracts?: DerivOpenContract[];
     recentTransactions?: DerivTransactionRecord[];
+    settledContracts?: DerivClosedContract[];
   }): DerivClientStatus {
     this.wsFallbackRequired = true;
     this.connecting = false;
@@ -1395,6 +1526,13 @@ export class DerivOAuthAndWsClient extends EventEmitter {
     }
     if (Array.isArray(payload.recentTransactions)) {
       this.recentTransactions = payload.recentTransactions.slice(0, 100);
+    }
+    if (Array.isArray(payload.settledContracts)) {
+      for (const c of payload.settledContracts) {
+        if (c && typeof c.contractId === 'number' && Number.isFinite(c.contractId)) {
+          this.settledContracts.set(c.contractId, c);
+        }
+      }
     }
 
     const status = this.getStatus();
@@ -1506,6 +1644,79 @@ export class DerivOAuthAndWsClient extends EventEmitter {
       }
     }
     return this.getOpenContracts();
+  }
+
+  /**
+   * Asks Deriv directly for the current/final state of one contract (no subscription). Used by the
+   * War Room to confirm settlement when the `proposal_open_contract` stream may have been missed
+   * (WebSocket drop, serverless cold start) — Deriv's answer is authoritative for is_sold / status / profit.
+   */
+  public async getContractSettlement(
+    contractId: number,
+    options: { mirror?: boolean } = {},
+  ): Promise<DerivOpenContract | null> {
+    if (!this.authorized || !this.supportsDirectRequests()) return null;
+    const resp = await this.sendRequest({ proposal_open_contract: 1, contract_id: contractId });
+    const poc = resp.proposal_open_contract;
+    if (!poc || typeof poc !== 'object') return null;
+    const contract = parseDerivOpenContract(poc as Record<string, unknown>);
+    if (!contract || contract.contractId !== contractId) return null;
+    if (options.mirror === false) return contract; // read-only enrichment lookup (profit_table import)
+    this.openContracts.set(contract.contractId, contract);
+    this.emit('proposal_open_contract', contract);
+    if (contract.isSold) {
+      this.settledContracts.set(contract.contractId, {
+        contractId: contract.contractId,
+        symbol: contract.symbol,
+        contractType: contract.contractType,
+        buyPrice: contract.buyPrice,
+        sellPrice: Math.round((contract.buyPrice + contract.profit) * 100) / 100,
+        payout: contract.payout,
+        profit: contract.profit,
+        status: contract.status.toLowerCase(),
+        barrier: contract.barrier,
+        entrySpot: contract.entrySpot,
+        exitSpot: contract.currentSpot,
+        purchaseTime: contract.dateStart,
+        sellTime: Math.floor(Date.now() / 1000),
+        dateExpiry: contract.dateExpiry,
+        longcode: contract.longcode,
+        shortcode: '',
+      });
+    }
+    return contract;
+  }
+
+  /**
+   * Imports Deriv's own closed-contract history (`profit_table`, i.e. the "Closed" tab on Deriv)
+   * for the authorized account and returns the NOTOUCH entries, newest first. Errors are surfaced
+   * to the caller so the ledger can treat the import as "no data" rather than guessing.
+   */
+  public async fetchClosedNotouchContracts(options?: {
+    limit?: number;
+    /** Epoch seconds; only contracts sold on/after this instant are returned. */
+    dateFrom?: number;
+  }): Promise<DerivClosedContract[]> {
+    if (!this.authorized || !this.supportsDirectRequests()) return [];
+    const limit = Math.min(100, Math.max(1, Math.floor(options?.limit ?? 100)));
+    const body: Record<string, unknown> = { profit_table: 1, description: 1, limit, offset: 0, sort: 'DESC' };
+    if (options?.dateFrom && options.dateFrom > 0) {
+      body.date_from = Math.floor(options.dateFrom);
+    }
+    const resp = await this.sendRequest(body);
+    const table = resp.profit_table as { transactions?: unknown } | undefined;
+    const rows = Array.isArray(table?.transactions) ? (table!.transactions as Array<Record<string, unknown>>) : [];
+    const closed: DerivClosedContract[] = [];
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      if (!isNotouchContractType(row.contract_type) && !isNotouchContractType(String(row.shortcode || ''))) continue;
+      const parsed = parseDerivProfitTableTransaction(row);
+      if (!parsed) continue;
+      if (options?.dateFrom && options.dateFrom > 0 && parsed.sellTime > 0 && parsed.sellTime < options.dateFrom) continue;
+      this.settledContracts.set(parsed.contractId, parsed);
+      closed.push(parsed);
+    }
+    return closed.sort((a, b) => b.sellTime - a.sellTime);
   }
 
   public async forgetAllStreams(types: string[]): Promise<void> {

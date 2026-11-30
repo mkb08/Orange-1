@@ -35,6 +35,10 @@ interface WarRoomPositionItem {
   maeDistance: number;
   status: 'OPEN' | 'WON' | 'LOST' | 'EARLY_SELL_PROFIT' | 'EARLY_SELL_RESCUE';
   pnlUsd: number;
+  /** DERIV_IMPORT = contract adopted/imported from Deriv's own record (not opened by the council). */
+  source?: 'WARROOM' | 'DERIV_IMPORT';
+  /** Deriv epoch expiry (seconds) for LIVE_DERIV contracts. */
+  dateExpiry?: number;
   lastGuardianDecision?: {
     action: string;
     reason: string;
@@ -772,7 +776,11 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                   <span>Spot: {state.activePosition.currentSpot.toFixed(2)}</span>
                   <span>Barrier: {state.activePosition.barrierPrice.toFixed(2)}</span>
                   <span>Bid: ${state.activePosition.bidPrice.toFixed(2)}</span>
-                  <span>Expiry: t={state.activePosition.expirySecInWindow}s</span>
+                  <span>
+                    {state.activePosition.mode === 'LIVE_DERIV' && state.activePosition.dateExpiry
+                      ? `Deriv expiry: in ${Math.max(0, state.activePosition.dateExpiry - Math.floor(Date.now() / 1000))}s`
+                      : `Expiry: t=${state.activePosition.expirySecInWindow}s`}
+                  </span>
                 </div>
                 {state.activePosition.lastGuardianDecision && (
                   <p className="mt-2 text-slate-700">
@@ -803,6 +811,14 @@ export const Phase4WarRoomPanel: React.FC<Phase4WarRoomPanelProps> = ({
                       <tr key={p.contractId}>
                         <td className="py-1.5 pr-2 text-slate-900">
                           #{p.contractId} · {p.symbol} (t={p.entryElapsedSec}s)
+                          {p.source === 'DERIV_IMPORT' && (
+                            <span
+                              title="Settled on Deriv outside the council (Scanner / manual / previous process); imported from Deriv's record"
+                              className="ml-1.5 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600"
+                            >
+                              Deriv
+                            </span>
+                          )}
                         </td>
                         <td className="py-1.5 pr-2 text-slate-700">
                           {p.direction} {p.barrierOffset}

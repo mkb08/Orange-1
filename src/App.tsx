@@ -65,6 +65,7 @@ export default function App() {
           accounts: snap.status.accounts,
           openContracts: snap.openContracts,
           recentTransactions: snap.recentTransactions,
+          settledContracts: snap.settledContracts,
         }),
       });
     } catch {
