@@ -173,7 +173,8 @@ export const CHIMERA_HYBRID_SPEC = {
   ],
   slowAndCounterfactualLoop: [
     'At t = 300s window close, Counterfactual Full-Matrix Shadow Replay evaluates every second t in [120, 295] and every barrier offset against the recorded tick path.',
-    'Agent 17 produces a structured tick-by-tick autopsy (MAE, best entry second, early-sell vs hold counterfactual) stored in SQLite.',
+    'Agent 17 produces a structured tick-by-tick autopsy (MAE, best entry second, early-sell vs hold counterfactual) stored in
+    Postgres.',
     'Agent 18 updates FTRL weights, Beta priors, LinUCB covariance matrices, Hedge agent weights, and symbolic veto rules before the next 5-minute Reconnaissance phase begins.',
     'Every 25 windows, Constrained Differential Evolution evaluates candidate Agent 16 exit thresholds on walk-forward OOS folds.'
   ]
@@ -211,7 +212,7 @@ export const PHASE_ROADMAP: PhaseRoadmapItem[] = [
     deliverables: [
       'Exact 300s cycle controller (Min 0-2 Recon vs Min 2-5 Last-3-Minutes Sniper Gate)',
       '8-Dimensional Config Matrix Tensor across timing, duration, barrier, asset, EV, and exit rules',
-      'SQLite persistence + full CHIMERA-NT Counterfactual Shadow Replay & FTRL/Bayesian/Hedge engine'
+      'Postgres persistence + full CHIMERA-NT Counterfactual Shadow Replay & FTRL/Bayesian/Hedge engine'
     ]
   },
   {
