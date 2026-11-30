@@ -11,3 +11,6 @@ coverage/
 deploy/gce/data/
 deploy/gce/caddy_data/
 deploy/gce/caddy_config/
+
+# Local ledger (embedded Postgres used when DATABASE_URL is unset) — never commit
+data/

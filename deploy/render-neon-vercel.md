@@ -1,0 +1,110 @@
+# Hosting: Vercel (UI) + Render (backend) + Neon (ledger)
+
+One always-on place for the trading brain, one durable place for its memory, and your existing URL unchanged.
+
+```
+Browser ──HTTPS──▶ Vercel  orange-notouch-syndicate.vercel.app
+                    │  • React UI (static)
+                    │  • /api/*  and  /auth/callback  proxied ──▶ Render  https://orange-notouch-syndicate.onrender.com
+                    │      (vercel.json rewrites)                     │  • node server.ts in Docker, always on
+                    └──WebSocket /ws ────────────────────────────────▶│  • War Room council loop, Deriv WebSocket
+                                                                   └──▶ Neon Postgres (DATABASE_URL)
+                                                                        trades · windows · lessons · CHIMERA state
+```
+
+Why this shape: on Vercel the server froze between invocations, which killed the Deriv session and the
+War Room loop. Render runs the server as one long-lived process; the ledger moved out of the (ephemeral)
+container filesystem into Neon so it survives redeploys. Vercel keeps the UI and proxies the API, so the
+**Deriv OAuth redirect URL stays exactly `https://orange-notouch-syndicate.vercel.app/auth/callback`**.
+
+## Cost
+
+| Piece | Plan | Cost | Caveat |
+| --- | --- | --- | --- |
+| Vercel | Hobby | $0 | — |
+| Render web service | Free | $0 | Spins down after 15 min without traffic (~1 min cold start). The bundled GitHub Action pings `/api/health` every 10 min to keep it awake. |
+| Render web service | Starter | $7/month | Truly always-on, no ping needed. One-line change: `plan: starter` in `render.yaml`. |
+| Neon | Free | $0 | 100 CU-hours/month, 1 GB storage, compute sleeps after 5 idle min. The server batches ledger writes (default every 15 min, live Deriv rows immediately) so a 24/7 council uses roughly 60 CU-h/month. |
+
+Nothing here can bill you unexpectedly: all three free tiers are hard-capped (Render/Neon suspend rather than charge).
+
+## One-time setup (≈15 minutes)
+
+### 1. Neon — create the database
+
+1. neon.tech → **Create Project** → name `orange-notouch-syndicate`, region **AWS eu-central-1 (Frankfurt)** (same as the Render service), Postgres 17.
+2. **Connect** → choose **Pooled connection** (host ends in `-pooler.eu-central-1.aws.neon.tech`) → copy the URL. It looks like
+   `postgresql://user:password@ep-xxxx-pooler.eu-central-1.aws.neon.tech/neondb?sslmode=require`.
+3. Leave **IP Allow** at "All" (Render's free tier has no fixed outbound IPs).
+
+### 2. Render — create the backend
+
+1. Push this branch to GitHub (or merge it to `main`; the Blueprint deploys `main` by default — pick the right branch in the next step).
+2. render.com → **New +** → **Blueprint** → connect `mkb08/Orange-1` → Render reads `render.yaml` and shows one service: `orange-notouch-syndicate` (Docker, Free, Frankfurt, health check `/api/health`).
+3. Fill in the prompted values and **Apply**:
+
+   | Variable | Value |
+   | --- | --- |
+   | `DATABASE_URL` | the Neon **pooled** URL from step 1 |
+   | `DERIV_APP_ID` | `356mjf4UaNxdoqMSlxm3D` |
+   | `GEMINI_API_KEYS` / `GROQ_API_KEYS` / `NVIDIA_NIM_API_KEYS` | optional — the council runs without LLMs; paste what you had on Vercel |
+
+   (`SESSION_SECRET` is generated; `APP_URL`, cadence and retention values are pre-filled from `render.yaml`.)
+4. Wait for the first build (Docker, 5–10 min). When the service is **Live**, open `https://<service>.onrender.com/api/health`.
+   Expect `"ok":true` and `"ledger":{"storage":"postgres://…neon.tech/neondb",…}` (credential-free) — that proves Render ↔ Neon works.
+5. Note the public URL, e.g. `https://orange-notouch-syndicate.onrender.com`. If it is **not** that exact host, edit the three `destination` lines in `vercel.json` and commit.
+
+### 3. Vercel — switch the project to "UI + proxy"
+
+1. Make the branch that contains this kit the **Production Branch** (Project → Settings → Git), or merge it into `main`.
+2. Redeploy (Deployments → ⋯ → Redeploy). The build now only produces the static UI; `api/` is gone.
+3. Check `https://orange-notouch-syndicate.vercel.app/api/health` — it must return the **Render** payload (Neon storage, `realtimeBaseUrl`). Then the proxy works and the Deriv redirect URL did not change.
+
+### 4. GitHub — keep the free Render service awake
+
+Repository → **Settings → Secrets and variables → Actions → Variables → New repository variable**:
+`RENDER_BACKEND_URL` = `https://orange-notouch-syndicate.onrender.com` (no trailing slash).
+`.github/workflows/keepalive.yml` pings `/api/health` every 10 minutes from then on. (Alternative: any free
+HTTP monitor such as UptimeRobot at a 5–10 minute interval. Skip this step entirely on the Starter plan.)
+
+### 5. Verify in the browser
+
+1. Open the UI, connect Deriv, start the War Room.
+2. The panel header shows the live "Real-Time WebSocket Council Feed" (the socket now goes straight to Render — `/api/health` → `realtimeBaseUrl` tells the page where).
+3. Render → the service → **Logs**: `[dataCollector] ledger ready on postgres://…neon.tech…`.
+4. Neon → SQL Editor: `select source, outcome, pnl, closed_at from trades order by closed_at desc limit 20;`
+   Paper trades appear within 15 minutes (or immediately when you open the dashboard — reads flush first); live Deriv rows are written at once.
+
+## How the ledger behaves (so nothing surprises you)
+
+* The server keeps the ledger in memory and is its **single writer**; Postgres is the durable replica.
+  Reads never hit the network, so the dashboard, the council and the 20-agent debate cost no Neon compute time.
+* Queued writes are committed as **one transaction every 15 minutes** (`LEDGER_FLUSH_INTERVAL_MS=900000`), and immediately for
+  `LIVE_DERIV` rows (open/close, Deriv settlement reconciliation) and the operator stake. A graceful stop (SIGTERM on redeploy) commits everything queued.
+  Worst case after a hard crash: up to 15 minutes of *paper* ticks/evals and paper trade rows are lost; live rows are already committed and Deriv remains authoritative.
+* Retention keeps the database inside Neon's 1 GB: ticks 7 days, matrix-evaluation audit rows 30 days. Windows, counterfactuals, lessons, trades and CHIMERA state are never pruned.
+* **Neon budget**: every database touch keeps the compute awake ~5 minutes (≈0.02 CU-h). The 15-minute cadence ≈ 60 CU-h/month; an open dashboard adds roughly 0.15 CU-h per hour. If Neon ever shows "quota exceeded", the compute resumes on the 1st; raise `LEDGER_FLUSH_INTERVAL_MS` or move to Neon Launch (pay-per-use, a few cents/month here).
+* One Render instance only. Free tier redeploys have ~1 minute of downtime; Starter has zero-downtime deploys.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `…vercel.app/api/health` returns 502/504 | Render is asleep or `vercel.json` points at the wrong host. Open the Render URL directly; fix the URL; wait ~60 s after idle. |
+| UI works but "Real-Time WebSocket" never connects | `/api/health` → `realtimeBaseUrl` must be the Render `wss://` host; Render must be awake. The HTTP step loop keeps the panel working meanwhile. |
+| Deriv OAuth: `redirect_uri` mismatch | The redirect is derived from the page origin, so it must be the Vercel URL. Do not set `DERIV_REDIRECT_URI` on Render to something else; `APP_URL` should be the Vercel URL. |
+| Render log: `Could not open the ledger database (DATABASE_URL unset)` | Add `DATABASE_URL` in the service's Environment tab and redeploy. Use the **pooled** Neon URL. |
+| Render log: batch flush failed / `password authentication failed` | Wrong Neon URL or Neon project paused; check the Neon console. |
+
+## Roll back
+
+Vercel-only hosting (API as a serverless function with SQLite in `/tmp`) is one `git revert` away: restore `api/index.ts` and the previous `vercel.json` from history. It has the freezing problem this setup fixes.
+
+## Upgrade paths
+
+* Always-on without pings: `render.yaml` → `plan: starter` ($7/month), disable the keep-alive workflow.
+* No compute cap on the database: Neon → **Launch** (pay-per-use). Nothing to change in the app.
+
+---
+
+The earlier Google Cloud kits in `deploy/gce/`, `deploy/gce-free-vm.md` and `deploy/cloud-run.md` are superseded by this setup and can be deleted.

@@ -1,0 +1,53 @@
+# Render Blueprint — the always-on backend for the NOTOUCH Syndicate.
+#
+#   Vercel  = React UI + your existing domain, proxies /api/* and /auth/callback here (vercel.json)
+#   Render  = this service: one long-lived Node process (API, War Room loop, Deriv WebSocket)
+#   Neon    = Postgres ledger, reached through DATABASE_URL (durable across redeploys)
+#
+# Create it: Render dashboard -> New -> Blueprint -> select this repository.
+# Values marked `sync: false` are prompted once and stored by Render.
+#
+# Plan: `free` spins down after 15 minutes without inbound traffic (~1 min cold start). The included
+# GitHub Actions keep-alive (.github/workflows/keepalive.yml) pings /api/health every 10 minutes so the
+# council keeps running. For a guaranteed always-on service change `plan` to `starter` ($7/month) and
+# disable the keep-alive workflow.
+services:
+  - type: web
+    name: orange-notouch-syndicate
+    runtime: docker
+    plan: free
+    region: frankfurt          # keep in the same region as the Neon project (AWS eu-central-1)
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Neon: Project -> Connect -> "Pooled connection" (host ends in -pooler.<region>.aws.neon.tech).
+      - key: DATABASE_URL
+        sync: false
+      # Public URL of the backend is injected by Render as RENDER_EXTERNAL_URL (no setup needed).
+      # Public URL of the UI (Vercel). Used for links and as the default Deriv OAuth redirect base.
+      - key: APP_URL
+        value: https://orange-notouch-syndicate.vercel.app
+      - key: DERIV_APP_ID
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      # LLM providers for the 20-agent debate (optional: the council runs without them).
+      - key: GEMINI_API_KEYS
+        sync: false
+      - key: GROQ_API_KEYS
+        sync: false
+      - key: NVIDIA_NIM_API_KEYS
+        sync: false
+      # Ledger write cadence. 15 min keeps Neon's free compute budget (100 CU-h/month): every database
+      # touch wakes the compute for ~5 minutes. Live Deriv rows always commit immediately.
+      - key: LEDGER_FLUSH_INTERVAL_MS
+        value: "900000"
+      - key: TICK_RETENTION_DAYS
+        value: "7"
+      - key: MATRIX_EVAL_RETENTION_DAYS
+        value: "30"

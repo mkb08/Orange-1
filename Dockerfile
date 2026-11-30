@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
-# NOTOUCH Syndicate — standalone, always-on server image (Cloud Run / any container host).
+# NOTOUCH Syndicate — standalone, always-on backend image (Render / any container host).
 #
 # Why this exists: on Vercel the Deriv WebSocket and the War Room loop live in function memory and are
-# frozen when the instance idles. This image runs `server.ts` as one long-lived Node process
-# (serves the Vite build, the JSON API and the real /ws WebSocket) so the session and the War Room stay up.
+# frozen when the instance idles. This image runs `server.ts` as one long-lived Node process (JSON API,
+# the War Room council loop, the Deriv WebSocket and the browser WebSocket feed) while Vercel keeps
+# serving the React UI and proxies /api/* here. The trade ledger lives in Neon Postgres (DATABASE_URL).
 #
-# Runtime requirements: Node >= 22.18 (native TypeScript type-stripping) and node:sqlite (>= 22.13).
+# Runtime requirements: Node >= 22.18 (native TypeScript type-stripping).
 
 ARG NODE_VERSION=22
 
@@ -14,31 +15,32 @@ ARG NODE_VERSION=22
 # ----------------------------------------------------------------------------------------------
 FROM node:${NODE_VERSION}-bookworm-slim AS build
 WORKDIR /app
-COPY package.json .npmrc ./
-# No package-lock.json is committed (bun.lock is), so install exactly like Vercel does.
-RUN npm install --legacy-peer-deps --no-audit --no-fund
+COPY package.json package-lock.json .npmrc ./
+# Same pinned versions as CI and Vercel (npm ci fails loudly if the lockfile is out of sync).
+RUN npm ci --legacy-peer-deps --no-audit --no-fund
 COPY index.html vite.config.ts tsconfig.json ./
 COPY public ./public
 COPY src ./src
 RUN npx vite build
 
 # ----------------------------------------------------------------------------------------------
-# 2. Production dependencies only (runtime deps: express, ws, dotenv, @google/genai)
+# 2. Production dependencies only (runtime deps: express, ws, dotenv, @google/genai, pg).
+#    The embedded Postgres used for local development (@electric-sql/pglite) is a devDependency on
+#    purpose: without DATABASE_URL the server must fail fast instead of trading on an ephemeral ledger.
 # ----------------------------------------------------------------------------------------------
 FROM node:${NODE_VERSION}-bookworm-slim AS prod-deps
 WORKDIR /app
-COPY package.json .npmrc ./
-RUN npm install --omit=dev --legacy-peer-deps --no-audit --no-fund
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund
 
 # ----------------------------------------------------------------------------------------------
 # 3. Runtime image
 # ----------------------------------------------------------------------------------------------
 FROM node:${NODE_VERSION}-bookworm-slim AS runtime
+# DATABASE_URL (Neon Postgres) is injected by the host (see render.yaml). Ledger writes are batched
+# in memory and committed on a cadence; SIGTERM triggers a final flush.
 ENV NODE_ENV=production \
-    PORT=8080 \
-    # SQLite ledger directory. Mount a volume here (Cloud Run: --add-volume ... mount-path=/data and
-    # set DATA_DIR=/data) to keep trade history across re-deploys. Left ephemeral otherwise.
-    DATA_DIR=/app/data
+    PORT=8080
 WORKDIR /app
 
 # CA certificates for outbound TLS (Deriv OAuth/WS, LLM providers).
@@ -51,13 +53,13 @@ COPY --chown=node:node package.json .npmrc server.ts ./
 COPY --chown=node:node server ./server
 COPY --from=build --chown=node:node /app/dist ./dist
 
-# Writable ledger directory for the unprivileged runtime user (SQLite WAL needs directory write access).
+# Writable scratch directory for the unprivileged runtime user (embedded Postgres fallback for local docker runs).
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 
 EXPOSE 8080
 
-# Used by plain Docker / Compose. Cloud Run ignores HEALTHCHECK (it probes $PORT with HTTP itself).
+# Used by plain Docker / Compose. Render probes healthCheckPath (/api/health) over HTTP itself.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
