@@ -35,6 +35,28 @@ Two ways to run it:
 
 ---
 
+## Quick start — one command in Cloud Shell
+
+Open **https://shell.cloud.google.com** (signed in with your Google account), make sure a billing
+account exists (**console.cloud.google.com/billing** → Add billing account — the only manual Google
+step), then paste:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mkb08/Orange-1/refs/heads/arena/8f295485-orange-1/deploy/gce/cloud-shell-setup.sh \
+  | bash -s -- --domain trading.example.com --deriv-app-id YOUR_DERIV_APP_ID
+```
+
+`deploy/gce/cloud-shell-setup.sh` then does sections 1–6 below by itself: creates the project (if no
+`--project-id`), links billing, enables the API, creates the firewall rules, grants you IAP SSH, adds
+the $1 budget alert, creates the VM, clones the repo onto it, runs `bootstrap.sh`, writes `.env` and
+starts the stack under systemd. It is idempotent — re-run it to re‑apply configuration. Omit `--domain`
+to try the system over plain HTTP on the VM IP (Deriv API‑token sign‑in) before you have a domain.
+
+You still do by hand: the **DNS A record** (step 2.4), the **Deriv redirect URL** (step 4.3) and the
+**sign‑in** (step 4.4). Run `bash cloud-shell-setup.sh --help` for all options.
+
+---
+
 ## 1. Prerequisites
 
 * A Google account with **billing enabled** (a card is required even for $0 usage).
@@ -275,6 +297,7 @@ Use when you refuse the $3.65 IP charge and your domain can live on Cloudflare (
 
 | File | Role |
 |---|---|
+| `cloud-shell-setup.sh` | **One command for Cloud Shell**: project → billing → firewall → budget → VM → clone → bootstrap → `.env` → start. Idempotent. |
 | `docker-compose.yml` | The app container (built from the repo `Dockerfile`), ledger bind mount, log rotation. |
 | `docker-compose.caddy.yml` / `Caddyfile` | Option A: automatic HTTPS + WebSocket proxy on ports 80/443. |
 | `docker-compose.tunnel.yml` | Option B: cloudflared outbound tunnel. |
