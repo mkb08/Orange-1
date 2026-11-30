@@ -107,12 +107,20 @@ never loads).
 4. Check `https://orange-1-9i68.vercel.app/api/health` — it must return the **Render** payload (Neon storage,
    `realtimeBaseUrl`, the new app id). Then the proxy works.
 
-### 4. GitHub — keep the free Render service awake
+### 4. Keep the free Render service awake
 
-Repository → **Settings → Secrets and variables → Actions → Variables → New repository variable**:
-`RENDER_BACKEND_URL` = `https://orange-notouch-syndicate.onrender.com` (no trailing slash).
-`.github/workflows/keepalive.yml` pings `/api/health` every 10 minutes from then on. (Alternative: any free
-HTTP monitor such as UptimeRobot at a 5–10 minute interval. Skip this step entirely on the Starter plan.)
+Render's free plan spins the service down after 15 minutes without inbound traffic — with Option A that also
+means the UI takes ~1 min to load after a pause, and the council loop stops meanwhile. `.github/workflows/keepalive.yml`
+pings `/api/health` every 10 minutes; it needs no setup (the service URL is its default; override it with the
+repository variable `RENDER_BACKEND_URL` if the service is ever renamed).
+
+**GitHub only runs scheduled workflows from the default branch.** Until this branch is merged into `main` the
+cron stays silent, so pick one for the meantime:
+
+* merge this branch into `main` (also brings the ledger fix to `main`), or
+* any free external HTTP monitor (e.g. UptimeRobot, 5–10 minute interval) pointed at
+  `https://orange-notouch-syndicate.onrender.com/api/health`, or
+* Render **Starter** ($7/month): truly always-on — change `plan: starter` in `render.yaml`, disable the workflow.
 
 ### 5. Verify in the browser
 

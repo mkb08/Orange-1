@@ -1,11 +1,14 @@
 name: Keep Render backend awake
 
-# Render's free web service spins down after 15 minutes without inbound traffic. This pings the health
-# endpoint every 10 minutes so the War Room council and the Deriv WebSocket stay up. Disable this
-# workflow once the service is on a paid (always-on) plan.
+# Render's free web service spins down after 15 minutes without inbound traffic, which stops the War
+# Room council loop and the Deriv WebSocket. This pings the health endpoint every 10 minutes so the
+# service stays up. Disable this workflow once the service is on a paid (always-on) plan.
 #
-# One-time setup: repository Settings -> Secrets and variables -> Actions -> Variables
-#   RENDER_BACKEND_URL = https://<your-service>.onrender.com   (no trailing slash)
+# No setup needed: the service URL below is the default. To point at another service, set the
+# repository variable RENDER_BACKEND_URL (Settings -> Secrets and variables -> Actions -> Variables).
+#
+# GitHub runs scheduled workflows only from the repository's DEFAULT branch. Until this file is on
+# `main`, the cron does not fire — merge this branch (or use any external HTTP monitor meanwhile).
 
 on:
   schedule:
@@ -18,9 +21,8 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Ping /api/health
+        env:
+          RENDER_BACKEND_URL: ${{ vars.RENDER_BACKEND_URL || 'https://orange-notouch-syndicate.onrender.com' }}
         run: |
-          if [ -z "${{ vars.RENDER_BACKEND_URL }}" ]; then
-            echo "RENDER_BACKEND_URL repository variable is not set; nothing to ping."
-            exit 0
-          fi
-          curl -fsS -m 100 --retry 2 --retry-delay 5 "${{ vars.RENDER_BACKEND_URL }}/api/health"
+          curl -fsS -m 100 --retry 2 --retry-delay 5 "$RENDER_BACKEND_URL/api/health" | head -c 300
+          echo
